@@ -98,6 +98,28 @@ body{color:var(--mb-ink);background:var(--mb-bg)}
   color:#fff;
 }
 .mb-hero .lead{color:rgba(255,255,255,.85)}
+.mb-hero-benefit {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  padding: .4rem .55rem;
+  border: 1px solid rgba(255,255,255,.2);
+  border-radius: .65rem;
+  background: rgba(255,255,255,.07);
+}
+.mb-hero-benefit-icon {
+  flex: 0 0 1.2rem;
+  color: #f8e69c;
+  text-align: center;
+}
+.mb-hero-benefit h2 { font-size: .875rem; }
+@media (min-width: 992px) {
+  .mb-hero-benefits { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (min-width: 992px) and (max-width: 1199.98px) {
+  .mb-hero-benefit { align-items: flex-start; flex-direction: column; gap: .1rem; }
+  .mb-hero-benefit-icon { flex-basis: auto; }
+}
 .mb-badge{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.18)}
 .mb-section-title{letter-spacing:.02em}
 .mb-muted{color:var(--mb-muted)}

@@ -28,6 +28,8 @@ function admin_icon(string $name): string {
     'database-up' => 'M16 6c0 2-3 3-6 3S4 8 4 6s3-3 6-3 6 1 6 3z M4 6v12c0 2 3 3 6 3m6-15v4 M4 12c0 2 3 3 6 3 M17 21v-8m-3 3 3-3 3 3',
     'filter' => 'M3 5h18l-7 8v5l-4 2v-7z',
     'reset' => 'M3 11a9 9 0 1 1 2 7 M3 5v6h6',
+    'key' => 'M14 12a5 5 0 1 0-4-4l-7 7v5h5v-3h3z M17 7h.01',
+    'lock' => 'M5 11h14v10H5z M8 11V7a4 4 0 0 1 8 0v4 M12 15v2',
     'check' => 'M5 12l4 4L19 6',
   ];
   return '<svg class="admin-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' . $paths[$name] . '"/></svg>';

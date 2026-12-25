@@ -50,9 +50,7 @@ if ($q !== '') {
     <div>
       <h1 class="display-6 fw-bold mb-1">Projects</h1>
       <div class="mb-muted">Selected builds, renovations, and completed spaces delivered by Maorin Builders.</div>
-      <?php if ($hasAnyShowcaseRecords && !$projects && !$isPreview): ?>
-        <div class="small text-muted mt-2">No published showcase projects are available yet.</div>
-      <?php elseif ($isPreview && $canPreviewDrafts): ?>
+      <?php if ($isPreview && $canPreviewDrafts): ?>
         <div class="small text-muted mt-2">Preview mode is showing draft and published showcase records.</div>
       <?php endif; ?>
     </div>
@@ -70,7 +68,7 @@ if ($q !== '') {
   <div class="row g-4">
     <?php if (!$projects): ?>
       <div class="col-12">
-        <div class="alert alert-warning">No projects match your search.</div>
+        <div class="alert alert-warning"><?= $q !== '' || ($status !== '' && $status !== 'all') ? 'No projects match your filters.' : 'No projects to show yet.' ?></div>
       </div>
     <?php endif; ?>
 

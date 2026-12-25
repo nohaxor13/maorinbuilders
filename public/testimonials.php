@@ -35,7 +35,7 @@ include __DIR__ . '/templates/header.php';
   </div>
 
   <?php if (!$rows): ?>
-    <div class="alert alert-secondary">No testimonials published yet. Check back soon.</div>
+    <div class="alert alert-secondary">No testimonials to show yet.</div>
   <?php else: ?>
     <div class="row g-3">
       <?php foreach ($rows as $t): ?>

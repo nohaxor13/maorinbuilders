@@ -1100,36 +1100,43 @@ include __DIR__ . '/templates/header.php';
                     </div>
                   </td>
                   <td><span class="badge <?= $disabled ? 'text-bg-secondary' : 'text-bg-success' ?>"><?= $disabled ? 'Deactivated' : 'Active' ?></span></td>
-                  <td class="text-nowrap">
-                    <button
-                      class="btn btn-sm btn-outline-primary me-1"
-                      data-bs-toggle="modal"
-                      data-bs-target="#staffEditModal"
-                      data-user-id="<?= (int)$staff['id'] ?>"
-                      data-name="<?= htmlspecialchars((string)$staff['name'], ENT_QUOTES, 'UTF-8') ?>"
-                      data-email="<?= htmlspecialchars((string)$staff['email'], ENT_QUOTES, 'UTF-8') ?>"
-                      data-role="<?= htmlspecialchars((string)$staff['role'], ENT_QUOTES, 'UTF-8') ?>"
-                      data-job-title="<?= htmlspecialchars((string)($staff['job_title'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
-                      data-department="<?= htmlspecialchars((string)($staff['department'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
-                      data-phone="<?= htmlspecialchars((string)($staff['phone'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
-                      data-address="<?= htmlspecialchars((string)($staff['address'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
-                      data-bio="<?= htmlspecialchars((string)($staff['bio'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
-                    >Edit</button>
-                    <button
-                      class="btn btn-sm btn-outline-danger"
-                      data-bs-toggle="modal"
-                      data-bs-target="#passwordModal"
-                      data-user-id="<?= (int)$staff['id'] ?>"
-                      data-name="<?= htmlspecialchars((string)$staff['name'], ENT_QUOTES, 'UTF-8') ?>"
-                    >Reset pass</button>
-                    <?php if ($staff['role'] !== 'admin' && (int)$staff['id'] !== $currentAdminId): ?>
-                      <form method="post" action="<?= admin_catalog_escape(admin_staff_url()) ?>" class="d-inline" <?php if (!$disabled): ?>onsubmit="return confirm('Deactivate this staff account?')"<?php endif; ?>>
-                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8') ?>">
-                        <input type="hidden" name="user_id" value="<?= (int)$staff['id'] ?>">
-                        <input type="hidden" name="enabled" value="<?= $disabled ? '1' : '0' ?>">
-                        <button class="btn btn-sm <?= $disabled ? 'btn-outline-success' : 'btn-outline-danger' ?>" name="action" value="set_staff_access"><?= $disabled ? 'Restore access' : 'Deactivate' ?></button>
-                      </form>
-                    <?php endif; ?>
+                  <td>
+                    <div class="d-inline-flex flex-nowrap align-items-center gap-1">
+                      <button
+                        class="btn btn-sm btn-outline-primary admin-staff-action"
+                        type="button" aria-label="Edit" data-admin-action-tooltip="Edit"
+                        data-bs-toggle="modal"
+                        data-bs-target="#staffEditModal"
+                        data-user-id="<?= (int)$staff['id'] ?>"
+                        data-name="<?= htmlspecialchars((string)$staff['name'], ENT_QUOTES, 'UTF-8') ?>"
+                        data-email="<?= htmlspecialchars((string)$staff['email'], ENT_QUOTES, 'UTF-8') ?>"
+                        data-role="<?= htmlspecialchars((string)$staff['role'], ENT_QUOTES, 'UTF-8') ?>"
+                        data-job-title="<?= htmlspecialchars((string)($staff['job_title'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
+                        data-department="<?= htmlspecialchars((string)($staff['department'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
+                        data-phone="<?= htmlspecialchars((string)($staff['phone'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
+                        data-address="<?= htmlspecialchars((string)($staff['address'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
+                        data-bio="<?= htmlspecialchars((string)($staff['bio'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
+                      ><?= admin_icon('edit') ?></button>
+                      <button
+                        class="btn btn-sm btn-outline-danger admin-staff-action"
+                        type="button" aria-label="Reset password" data-admin-action-tooltip="Reset password"
+                        data-bs-toggle="modal"
+                        data-bs-target="#passwordModal"
+                        data-user-id="<?= (int)$staff['id'] ?>"
+                        data-name="<?= htmlspecialchars((string)$staff['name'], ENT_QUOTES, 'UTF-8') ?>"
+                      ><?= admin_icon('key') ?></button>
+                      <?php if ($staff['role'] !== 'admin' && (int)$staff['id'] !== $currentAdminId): ?>
+                        <?php $accessLabel = $disabled ? 'Restore access' : 'Deactivate'; ?>
+                        <form method="post" action="<?= admin_catalog_escape(admin_staff_url()) ?>" class="d-inline" <?php if (!$disabled): ?>onsubmit="return confirm('Deactivate this staff account?')"<?php endif; ?>>
+                          <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8') ?>">
+                          <input type="hidden" name="user_id" value="<?= (int)$staff['id'] ?>">
+                          <input type="hidden" name="enabled" value="<?= $disabled ? '1' : '0' ?>">
+                          <button type="submit" class="btn btn-sm admin-staff-action <?= $disabled ? 'btn-outline-success' : 'btn-outline-danger' ?>"
+                                  aria-label="<?= $accessLabel ?>" data-admin-action-tooltip="<?= $accessLabel ?>"
+                                  name="action" value="set_staff_access"><?= admin_icon($disabled ? 'shield' : 'lock') ?></button>
+                        </form>
+                      <?php endif; ?>
+                    </div>
                   </td>
                 </tr>
               <?php endforeach; ?>

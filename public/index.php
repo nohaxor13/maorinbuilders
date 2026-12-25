@@ -86,46 +86,25 @@ if (!$projects) {
             <li>Permits & documentation support</li>
           </ul>
         </div>
+        <ul class="mb-hero-benefits d-grid gap-2 mt-2 mb-0 list-unstyled" aria-label="What to expect">
+          <?php foreach ([
+            ['✓', 'Quality workmanship', 'Durable materials, clean finishes, and sound engineering.'],
+            ['⏱', 'Reliable timelines', 'Clear milestones, realistic schedules, and progress updates.'],
+            ['₱', 'Transparent costing', 'A clear scope and itemized quote upfront.'],
+          ] as [$icon, $heading, $description]): ?>
+            <li>
+              <div class="mb-hero-benefit h-100" tabindex="0" data-benefit-tooltip
+                   title="<?= htmlspecialchars($description, ENT_QUOTES, 'UTF-8') ?>">
+                <span class="mb-hero-benefit-icon" aria-hidden="true"><?= $icon ?></span>
+                <h2 class="h6 mb-0"><?= $heading ?></h2>
+              </div>
+            </li>
+          <?php endforeach; ?>
+        </ul>
       </div>
     </div>
   </div>
 </header>
-
-<section class="py-5">
-  <div class="container">
-    <div class="row g-4">
-      <div class="col-md-4">
-        <div class="card border-0 shadow-sm rounded-4 h-100">
-          <div class="card-body p-4">
-            <div class="mb-card-icon mb-3">
-              <span class="fw-bold">✓</span>
-            </div>
-            <div class="h5 mb-2">Quality workmanship</div>
-            <div class="mb-muted">We focus on durable materials, clean finishing, and proper engineering practice.</div>
-          </div>
-        </div>
-      </div>
-      <div class="col-md-4">
-        <div class="card border-0 shadow-sm rounded-4 h-100">
-          <div class="card-body p-4">
-            <div class="mb-card-icon mb-3"><span class="fw-bold">⏱</span></div>
-            <div class="h5 mb-2">Reliable timelines</div>
-            <div class="mb-muted">Clear milestones, progress updates, and realistic scheduling.</div>
-          </div>
-        </div>
-      </div>
-      <div class="col-md-4">
-        <div class="card border-0 shadow-sm rounded-4 h-100">
-          <div class="card-body p-4">
-            <div class="mb-card-icon mb-3"><span class="fw-bold">₱</span></div>
-            <div class="h5 mb-2">Transparent costing</div>
-            <div class="mb-muted">Upfront scope + itemized quotation, so expectations stay aligned.</div>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-</section>
 
 <section class="py-5">
   <div class="container">
@@ -180,4 +159,12 @@ if (!$projects) {
   </div>
 </section>
 
+<script>
+  document.addEventListener('DOMContentLoaded', () => {
+    if (!window.bootstrap?.Tooltip) return;
+    document.querySelectorAll('[data-benefit-tooltip]').forEach((card) => {
+      bootstrap.Tooltip.getOrCreateInstance(card);
+    });
+  });
+</script>
 <?php require $tplDir . '/footer.php'; ?>
