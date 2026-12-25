@@ -92,6 +92,36 @@ try {
         exit;
     }
 
+    if ($type === "supplier_branches") {
+        if (!current_user_can($pdo, 'create_journal')) {
+            http_response_code(403);
+            echo json_encode(["error" => "Forbidden"]);
+            exit;
+        }
+        $supplier = trim((string)($_GET["supplier"] ?? ""));
+        if ($supplier === "") {
+            echo json_encode([]);
+            exit;
+        }
+
+        // Keep different addresses visible even if the same TIN was entered for both.
+        $stmt = $pdo->prepare("
+            SELECT TRIM(p.tin) AS tin, TRIM(COALESCE(p.address, '')) AS address, p.vat_nvat
+            FROM purchase_entries p
+            INNER JOIN (
+                SELECT MAX(id) AS id
+                FROM purchase_entries
+                WHERE LOWER(TRIM(supplier)) = LOWER(?)
+                  AND tin IS NOT NULL AND TRIM(tin) <> ''
+                GROUP BY REPLACE(REPLACE(TRIM(tin), '-', ''), ' ', ''),
+                         LOWER(TRIM(COALESCE(address, '')))
+            ) AS branch ON branch.id = p.id
+            ORDER BY p.id DESC
+        ");
+        $stmt->execute([$supplier]);
+        echo json_encode($stmt->fetchAll(PDO::FETCH_ASSOC), JSON_INVALID_UTF8_SUBSTITUTE);
+        exit;
+    }
     if ($type === "address_for_supplier") {
         $supplierRaw = trim($_GET["supplier"] ?? "");
         $supplier = mb_strtolower($supplierRaw, 'UTF-8');

@@ -42,7 +42,15 @@
     });
   }
 
-  document.getElementById('clearFormBtn')?.addEventListener('click', () => {
+  form.addEventListener('purchase:branch-confirmed', () => {
+    for (const name of ['supplier', 'address', 'tin']) {
+      edited.add(name);
+      suggested.delete(name);
+      clearReview(form.elements[name]);
+    }
+  });
+
+  form.addEventListener('reset', () => {
     clearPhoto();
     edited.clear();
     suggested.clear();
@@ -68,13 +76,19 @@
       const data = await response.json();
       if (!response.ok) throw new Error(data.message);
 
+      const supplier = form.elements.supplier;
+      const scanSupplier = String(data.fields.supplier || '').trim().toLowerCase();
+      const currentSupplier = supplier.value.trim().toLowerCase();
+      const supplierConflict = scanSupplier && currentSupplier && scanSupplier !== currentSupplier &&
+        (edited.has('supplier') || suggested.get('supplier') !== supplier.value);
       const needsReview = [];
       const filled = [];
       for (const [name, label] of Object.entries(inputs)) {
         const input = form.elements[name];
         const value = data.fields[name];
         const previous = suggested.get(name);
-        const canFill = !edited.has(name) && (
+        const isBranchField = name === 'address' || name === 'tin';
+        const canFill = !(supplierConflict && isBranchField) && !edited.has(name) && (
           !input.value.trim() || previous === input.value ||
           (name === 'date' && input.value === initialDate)
         );
@@ -102,6 +116,7 @@
       if (!filled.length && !needsReview.length) messages.push('No form values changed.');
       preview.open = needsReview.length > 0 && !preview.hidden;
       status.textContent = messages.join(' ');
+      form.dispatchEvent(new CustomEvent('purchase:photo-reviewed', { detail: { supplier: data.fields.supplier, tin: data.fields.tin } }));
     } catch (error) {
       status.textContent = error instanceof SyntaxError
         ? 'The scan could not finish. Refresh your session or enter the purchase manually.'

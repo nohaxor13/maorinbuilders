@@ -9,7 +9,7 @@ require_permission($pdo, 'export_journal');
 
 use PurchasesIO\ExcelWriter;
 
-require __DIR__ . '/vendor/autoload.php';
+require __DIR__ . '/../vendor/autoload.php';
 
 // Filters (optional): date_from, date_to, supplier
 $dateFrom = $_GET['date_from'] ?? null;

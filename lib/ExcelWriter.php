@@ -2,6 +2,7 @@
 namespace PurchasesIO;
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
+use PhpOffice\PhpSpreadsheet\Cell\DataType;
 use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 
 class ExcelWriter {
@@ -20,31 +21,31 @@ class ExcelWriter {
     // Header row
     $r = 1; $c = 1;
     foreach ($headers as $h) {
-      $sheet->setCellValueByColumnAndRow($c++, $r, $h);
+      $sheet->setCellValue([$c++, $r], $h);
     }
 
     // Data rows
     foreach ($rows as $row) {
       $r++; $c = 1;
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['date'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['supplier'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['ref_page'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['tin'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['vat_nvat'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['address'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['category'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['description'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['project_name'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['reference'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['input_vat'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['vatable'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['non_vat'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['freight_handling'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['cash'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['account_title'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['debit'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['credit'] ?? null);
-      $sheet->setCellValueByColumnAndRow($c++, $r, $row['remarks'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['date'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['supplier'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['ref_page'] ?? null);
+      $sheet->setCellValueExplicit([$c++, $r], (string)($row['tin'] ?? ''), DataType::TYPE_STRING);
+      $sheet->setCellValue([$c++, $r], $row['vat_nvat'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['address'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['category'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['description'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['project_name'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['reference'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['input_vat'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['vatable'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['non_vat'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['freight_handling'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['cash'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['account_title'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['debit'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['credit'] ?? null);
+      $sheet->setCellValue([$c++, $r], $row['remarks'] ?? null);
     }
 
     // Basic styling (freeze header)

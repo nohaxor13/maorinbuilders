@@ -297,7 +297,8 @@
   function bindEvents() {
     attachAutocomplete("supplier", "supplier");
     attachAutocomplete("project", "project");
-    attachAutocomplete("address", "address");
+    const hasBranchChooser = !!document.getElementById("purchase-tin-dialog");
+    if (!hasBranchChooser) attachAutocomplete("address", "address");
 
     const descriptionFields = document.querySelectorAll('textarea[name="description"]');
     descriptionFields.forEach((el) => {
@@ -313,14 +314,14 @@
     });
 
     const supplierEl = document.getElementById("supplier");
-    if (supplierEl) {
+    if (supplierEl && !hasBranchChooser) {
       supplierEl.addEventListener("blur", handleSupplierChangeOrInput);
       supplierEl.addEventListener("change", handleSupplierChangeOrInput);
       supplierEl.addEventListener("input", debounce(handleSupplierChangeOrInput, 150));
     }
 
     const addressEl = document.getElementById("address");
-    if (addressEl) {
+    if (addressEl && !hasBranchChooser) {
       // track user edits to avoid overwriting address they typed
       addressEl.addEventListener("input", () => {
         if (!programmaticAddressSet) addressDirty = true;

@@ -227,7 +227,7 @@ include "templates/header.php";
       <img id="purchase-photo-image" class="d-block mt-2" style="max-width: min(100%, 560px); height: auto;" alt="Uploaded receipt or invoice">
     </details>
   </div>
-
+  <?php endif; ?>
 
   <?php if ($success): ?>
     <div class="alert alert-success mt-2">✅ Saved <strong>Entry #<?= (int)($saved_entry_no ?? ($_SESSION['last_purchase_id'] ?? 0)) ?></strong> — <strong><?= htmlspecialchars($saved_date ?? "") ?></strong> — <strong><?= htmlspecialchars($saved_supplier ?? "") ?></strong> — Net: <strong>₱<?= htmlspecialchars($saved_net_disp ?? "") ?></strong></div>
@@ -235,8 +235,6 @@ include "templates/header.php";
     <div class="alert alert-info mt-2">ℹ️ That was a page refresh of your last submission. No new entry was created.</div>
   <?php elseif ($error_msg): ?>
     <div class="alert alert-warning mt-2"><?= htmlspecialchars($error_msg) ?></div>
-  <?php endif; ?>
-
   <?php endif; ?>
   <form id="purchaseForm" method="post" class="mt-3" autocomplete="off">
     <input type="hidden" name="form_nonce" value="<?= htmlspecialchars($form_nonce ?? ($_SESSION['form_nonce'] ?? '')) ?>">
@@ -282,8 +280,15 @@ include "templates/header.php";
       <div class="col-md-3">
         <label class="form-label">TIN <span class="text-danger">*</span></label>
         <input type="text" name="tin" id="tin" class="form-control" required
-               value="<?= old('tin') ?>" placeholder="###-###-###-###"
+               value="<?= old('tin') ?>" placeholder="###-###-###-###" maxlength="120"
                pattern="[\d\- ]{9,}" title="Numbers and dashes only">
+        <div id="purchase-tin-controls" hidden>
+          <div class="d-flex flex-wrap gap-2 mt-2">
+            <button type="button" id="choose-purchase-tin" class="btn btn-sm btn-outline-secondary">Choose TIN</button>
+            <button type="button" id="add-purchase-tin" class="btn btn-sm btn-outline-secondary">Add new TIN</button>
+          </div>
+          <div id="purchase-tin-status" class="form-text" role="status"></div>
+        </div>
       </div>
 
       <!-- Description (required) -->
@@ -414,8 +419,23 @@ include "templates/header.php";
   </form>
 </div>
 
-<!-- One source of truth for JS -->
+<dialog id="purchase-tin-dialog" class="border-0 rounded-3 shadow p-0 w-100"
+        style="max-width:min(34rem, 95vw)" aria-labelledby="purchase-tin-title">
+  <div class="p-3 border-bottom d-flex justify-content-between align-items-center gap-3">
+    <h2 id="purchase-tin-title" class="h5 mb-0">Choose supplier TIN</h2>
+    <button type="button" class="btn-close" data-close-purchase-tin aria-label="Close"></button>
+  </div>
+  <div class="p-3">
+    <p id="purchase-tin-prompt" class="text-muted mb-2"></p>
+    <div id="purchase-tin-options" class="list-group overflow-auto" style="max-height:45vh"></div>
+  </div>
+  <div class="p-3 border-top">
+    <button type="button" class="btn btn-outline-primary" data-add-purchase-tin>Add new TIN</button>
+  </div>
+</dialog>
+
 <script src="assets/script.js"></script>
+<script src="assets/purchase-branches.js"></script>
 <?php if ($photoScanEnabled): ?>
 <script src="assets/purchase-photo-scan.js"></script>
 <?php endif; ?>

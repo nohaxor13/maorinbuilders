@@ -182,7 +182,7 @@ foreach ($rows as $r) {
 
   $ws->setCellValue('C'.$rowNum, (string)($r['supplier'] ?? ''));
   $ws->setCellValue('D'.$rowNum, (string)($r['ref_page'] ?? ''));
-  $ws->setCellValue('F'.$rowNum, (string)($r['tin'] ?? ''));
+  $ws->setCellValueExplicit('F'.$rowNum, (string)($r['tin'] ?? ''), \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
   $ws->setCellValue('G'.$rowNum, (string)($r['vat_nvat'] ?? ''));
   $ws->setCellValue('H'.$rowNum, (string)($r['address'] ?? ''));
   $ws->setCellValue('I'.$rowNum, (string)($r['category'] ?? ''));
