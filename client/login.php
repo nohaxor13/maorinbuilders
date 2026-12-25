@@ -15,17 +15,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
   $stored = (string)($row['password_hash'] ?? '');
   $isValid = $row && ($stored !== '' ? (password_verify($pass, $stored) || hash_equals($stored, $pass)) : false);
   if ($isValid) {
-    if (function_exists('maintenance_mode_is_enabled') && maintenance_mode_is_enabled($pdo)) {
-      $err = 'The site is currently under maintenance. Client Portal login is temporarily unavailable.';
-    } else {
     $_SESSION['client_id'] = (int)$row['id'];
     header('Location: index.php');
     exit;
-    }
   }
-  if ($err === '') {
-    $err = 'Invalid email or password.';
-  }
+  $err = 'Invalid email or password.';
 }
 
 include __DIR__ . '/templates/header.php';

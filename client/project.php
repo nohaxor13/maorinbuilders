@@ -5,6 +5,7 @@ require __DIR__ . '/../helpers.php';
 ensure_client_portal_tables($pdo);
 require_feature($pdo, 'client_portal');
 redirect_client_if_not_logged_in();
+require __DIR__ . '/../includes/website_project_choices.php';
 
 $project_id = trim((string)($_GET['project_id'] ?? ''));
 if ($project_id === '') { http_response_code(400); die('Missing project_id'); }
@@ -15,11 +16,8 @@ if (!client_can_access_project($pdo, $client_id, $project_id)) {
   die('Forbidden');
 }
 
-$projectsData = require __DIR__ . '/../public/data/projects.php';
-$project = null;
-foreach ($projectsData as $p) {
-  if (($p['id'] ?? '') === $project_id) { $project = $p; break; }
-}
+$projectsData = website_project_choices($pdo);
+$project = $projectsData[$project_id] ?? null;
 if (!$project) { http_response_code(404); die('Project not found'); }
 
 $st = $pdo->prepare("SELECT * FROM website_project_status WHERE project_id=? LIMIT 1");
@@ -32,6 +30,7 @@ $status = $st->fetch(PDO::FETCH_ASSOC) ?: [
   'note'=>null
 ];
 
+ensure_website_project_updates($pdo);
 $st = $pdo->prepare("SELECT id, created_at, title, note, photo_path FROM website_project_updates WHERE project_id=? ORDER BY created_at DESC");
 $st->execute([$project_id]);
 $updates = $st->fetchAll(PDO::FETCH_ASSOC);

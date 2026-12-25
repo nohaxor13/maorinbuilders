@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require __DIR__ . '/config.php';
 require __DIR__ . '/helpers.php';
+require __DIR__ . '/includes/website_project_choices.php';
 redirect_if_not_logged_in();
 require_admin($pdo);
 
@@ -398,6 +399,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       log_staff_activity($pdo, $userId, 'staff_updated', 'Staff record updated by admin.', $currentAdminId ?: null);
       $pdo->commit();
       $flashSuccess = 'Staff details updated.';
+    } elseif ($action === 'set_staff_access') {
+      $userId = (int)($_POST['user_id'] ?? 0);
+      $enabled = (string)($_POST['enabled'] ?? '');
+      if ($userId <= 0 || $userId === $currentAdminId || !in_array($enabled, ['0', '1'], true)) {
+        throw new RuntimeException('Choose another staff account and a valid access state.');
+      }
+      $st = $pdo->prepare("SELECT u.id FROM users u LEFT JOIN user_roles r ON r.user_id=u.id WHERE u.id=? AND COALESCE(r.role, 'staff') <> 'admin'");
+      $st->execute([$userId]);
+      if (!$st->fetchColumn()) {
+        throw new RuntimeException('Only non-admin staff accounts can be deactivated or restored.');
+      }
+      site_setting_set($pdo, 'staff_disabled_' . $userId, $enabled === '1' ? '0' : '1');
+      $message = $enabled === '1' ? 'Staff access restored.' : 'Staff account deactivated.';
+      log_staff_activity($pdo, $userId, 'staff_access_changed', $message, $currentAdminId ?: null);
+      admin_set_flash_and_redirect('success', $message, '#tab-staff');
     } elseif ($action === 'reset_password') {
       $userId = (int)($_POST['user_id'] ?? 0);
       $password = (string)($_POST['password'] ?? '');
@@ -606,16 +622,7 @@ $pdo->exec(
    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
 );
 
-$pdo->exec(
-  "CREATE TABLE IF NOT EXISTS website_project_updates (
-     id INT AUTO_INCREMENT PRIMARY KEY,
-     project_id VARCHAR(64) NOT NULL,
-     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-     title VARCHAR(160) NOT NULL,
-     note TEXT NULL,
-     photo_path VARCHAR(255) NULL
-   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-);
+ensure_website_project_updates($pdo);
 
 ensure_client_portal_tables($pdo);
 
@@ -636,10 +643,12 @@ $maintenanceRetryAfter = (int)site_setting_get($pdo, 'maintenance_retry_after', 
 $staffList = $pdo->query(
   "SELECT u.id, u.name, u.email, u.created_at,
           COALESCE(r.role, 'staff') AS role,
+          COALESCE(staff_access.setting_value, '0') AS access_disabled,
           p.job_title, p.department, p.phone, p.address, p.bio, p.updated_at AS profile_updated_at
    FROM users u
    LEFT JOIN user_roles r ON r.user_id = u.id
    LEFT JOIN staff_profiles p ON p.user_id = u.id
+   LEFT JOIN site_settings staff_access ON staff_access.setting_key = CONCAT('staff_disabled_', u.id)
    ORDER BY u.created_at DESC"
 )->fetchAll(PDO::FETCH_ASSOC);
 
@@ -805,6 +814,7 @@ include __DIR__ . '/templates/header.php';
               <a class="btn btn-outline-secondary" href="testimonials_admin.php">Testimonials</a>
               <a class="btn btn-outline-secondary" href="project_updates_admin.php">Project updates</a>
               <a class="btn btn-outline-secondary" href="client_portal_admin.php">Client portal</a>
+              <a class="btn btn-outline-secondary" href="inquiries.php">Inquiries</a>
             </div>
           </div>
         </div>
@@ -1108,6 +1118,15 @@ include __DIR__ . '/templates/header.php';
                       data-user-id="<?= (int)$staff['id'] ?>"
                       data-name="<?= htmlspecialchars((string)$staff['name'], ENT_QUOTES, 'UTF-8') ?>"
                     >Reset pass</button>
+                    <?php if ($staff['role'] !== 'admin' && (int)$staff['id'] !== $currentAdminId): ?>
+                      <?php $disabled = (string)$staff['access_disabled'] === '1'; ?>
+                      <form method="post" class="d-inline" <?php if (!$disabled): ?>onsubmit="return confirm('Deactivate this staff account?')"<?php endif; ?>>
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8') ?>">
+                        <input type="hidden" name="user_id" value="<?= (int)$staff['id'] ?>">
+                        <input type="hidden" name="enabled" value="<?= $disabled ? '1' : '0' ?>">
+                        <button class="btn btn-sm <?= $disabled ? 'btn-outline-success' : 'btn-outline-danger' ?>" name="action" value="set_staff_access"><?= $disabled ? 'Restore access' : 'Deactivate' ?></button>
+                      </form>
+                    <?php endif; ?>
                   </td>
                 </tr>
               <?php endforeach; ?>
@@ -1302,6 +1321,7 @@ include __DIR__ . '/templates/header.php';
                 <div class="form-check form-switch fs-5">
                   <input class="form-check-input" type="checkbox" role="switch" id="modal_maintenance_mode" name="maintenance_mode" value="1" <?= $maintenanceEnabled ? 'checked' : '' ?>>
                   <label class="form-check-label" for="modal_maintenance_mode">Enable maintenance mode</label>
+                  <div class="form-text">Only signed-in admins can access the site during maintenance.</div>
                 </div>
               </div>
               <div class="col-md-8">

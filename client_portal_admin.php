@@ -3,337 +3,312 @@ declare(strict_types=1);
 
 require __DIR__ . '/config.php';
 require __DIR__ . '/helpers.php';
+require __DIR__ . '/includes/admin_records.php';
+require __DIR__ . '/includes/website_project_choices.php';
 redirect_if_not_logged_in();
 require_permission($pdo, 'manage_client_portal');
-ensure_client_portal_tables($pdo);
 require_feature($pdo, 'client_portal');
+ensure_client_portal_tables($pdo);
 
-// Optional role gate (uncomment if you want strict)
-// require_role($pdo, ['admin','project_manager','accounting','staff']);
-
-$projects = require __DIR__ . '/public/data/projects.php';
-
+$page = 'client_portal_admin.php';
 $uploadDir = __DIR__ . '/storage/uploads/project_files';
-if (!is_dir($uploadDir)) @mkdir($uploadDir, 0775, true);
+$sections = ['clients' => 'Clients', 'access' => 'Project access', 'status' => 'Project status', 'payments' => 'Payments', 'files' => 'Files'];
+$section = (string)($_GET['section'] ?? 'clients');
+if (!isset($sections[$section])) {
+    $section = 'clients';
+}
+$sectionUrl = $page . '?section=' . $section;
+$projects = ['' => 'Select project'];
+foreach (website_project_choices($pdo) as $key => $project) {
+    $projects[$key] = $project['title'] . ' (' . $key . ')';
+}
+$clients = ['' => 'Select client'];
+foreach ($pdo->query('SELECT id,name,email FROM website_clients ORDER BY name, id') as $client) {
+    $clients[$client['id']] = $client['name'] . ' • ' . $client['email'];
+}
 
-$flash = '';
+$projectField = ['Project', 'select', true, $projects];
+$fieldsBySection = [
+    'clients' => [
+        'name' => ['Name', 'text', true],
+        'email' => ['Email', 'email', true],
+        'phone' => ['Phone', 'tel'],
+    ],
+    'access' => [
+        'client_id' => ['Client', 'select', true, $clients],
+        'project_id' => $projectField,
+    ],
+    'status' => [
+        'project_id' => $projectField,
+        'status_label' => ['Status', 'text', true],
+        'progress_percent' => ['Progress % (0–100)', 'number', true],
+        'start_date' => ['Start date', 'date'],
+        'target_end_date' => ['Target end date', 'date'],
+        'note' => ['Note', 'textarea'],
+    ],
+    'payments' => [
+        'project_id' => $projectField,
+        'label' => ['Milestone', 'text', true],
+        'amount' => ['Amount', 'number', true],
+        'status' => ['Status', 'select', true, ['pending' => 'Pending', 'paid' => 'Paid']],
+        'due_date' => ['Due date', 'date'],
+        'paid_at' => ['Paid date', 'date'],
+        'note' => ['Note', 'text'],
+    ],
+    'files' => [
+        'project_id' => $projectField,
+        'kind' => ['Kind', 'text', true],
+        'display_name' => ['Display name', 'text', true],
+    ],
+];
+$defaults = ['status_label' => 'Ongoing', 'progress_percent' => '0', 'amount' => '0.00', 'status' => 'pending', 'kind' => 'Document'];
+$addLabels = ['clients' => 'Add client', 'access' => 'Assign project access', 'status' => 'Set project status', 'payments' => 'Add payment', 'files' => 'Upload file'];
+$tables = [
+    'clients' => 'website_clients',
+    'access' => 'website_client_projects',
+    'status' => 'website_project_status',
+    'payments' => 'website_project_payments',
+    'files' => 'website_project_files',
+];
+$table = $tables[$section];
+$fields = $fieldsBySection[$section];
+$keyColumn = $section === 'status' ? 'project_id' : 'id';
+$columns = implode(', ', array_unique([$keyColumn, ...array_keys($fields)]));
 
-$action = (string)($_POST['action'] ?? '');
-if ($action === 'create_client') {
-  $name  = trim((string)($_POST['name'] ?? ''));
-  $email = trim((string)($_POST['email'] ?? ''));
-  $phone = trim((string)($_POST['phone'] ?? ''));
-  $pass  = (string)($_POST['password'] ?? '');
-  if ($name && $email && $pass) {
-    $hash = password_hash($pass, PASSWORD_DEFAULT);
-    $st = $pdo->prepare("INSERT INTO website_clients (name,email,phone,password_hash) VALUES (?,?,?,?)");
-    try {
-      $st->execute([$name,$email,$phone ?: null,$hash]);
-      $flash = 'Client created.';
-    } catch (Throwable $e) {
-      $flash = 'Error: ' . $e->getMessage();
+if ($section === 'files' && isset($_GET['download'])) {
+    $st = $pdo->prepare('SELECT stored_name, display_name FROM website_project_files WHERE id=?');
+    $st->execute([(int)$_GET['download']]);
+    $file = $st->fetch();
+    $path = $file ? $uploadDir . '/' . basename($file['stored_name']) : '';
+    if (!$file || !is_file($path)) {
+        http_response_code(404);
+        exit('File not found.');
     }
-  } else $flash = 'Name, email, and password are required.';
+    header('Content-Type: application/octet-stream');
+    header('X-Content-Type-Options: nosniff');
+    header("Content-Disposition: attachment; filename*=UTF-8''" . rawurlencode($file['display_name']));
+    readfile($path);
+    exit;
 }
 
-if ($action === 'assign_project') {
-  $client_id = (int)($_POST['client_id'] ?? 0);
-  $project_id = trim((string)($_POST['project_id'] ?? ''));
-  if ($client_id && $project_id) {
-    $st = $pdo->prepare("INSERT IGNORE INTO website_client_projects (client_id, project_id) VALUES (?,?)");
-    $st->execute([$client_id, $project_id]);
-    $flash = 'Project assigned to client.';
-  } else $flash = 'Select client and project.';
+admin_records_post($page, function () use ($pdo, $section, $table, $keyColumn, $projects, $clients, $uploadDir): string {
+    $action = $_POST['action'] ?? '';
+    $id = trim((string)($_POST['id'] ?? ''));
+    if ($id !== '' && $section !== 'status' && !ctype_digit($id)) {
+        throw new RuntimeException('Invalid record ID.');
+    }
+    if (!in_array($action, ['save', 'delete'], true) || ($action === 'delete' && $id === '')) {
+        throw new RuntimeException('Choose a record and a valid action.');
+    }
+    $storedName = '';
+    $oldName = '';
+    $pdo->beginTransaction();
+    try {
+        $record = null;
+        if ($id !== '') {
+            $st = $pdo->prepare("SELECT * FROM $table WHERE $keyColumn=? FOR UPDATE");
+            $st->execute([$id]);
+            $record = $st->fetch();
+            if (!$record) {
+                throw new RuntimeException('Record was not found.');
+            }
+            $oldName = (string)($record['stored_name'] ?? '');
+        }
+
+        if ($action === 'delete') {
+            if ($section === 'clients') {
+                $pdo->prepare('DELETE FROM website_client_projects WHERE client_id=?')->execute([$id]);
+            }
+            $pdo->prepare("DELETE FROM $table WHERE $keyColumn=?")->execute([$id]);
+        } else {
+            $values = [];
+            if ($section !== 'clients') {
+                $project = admin_records_text('project_id', 64, true);
+                if (!isset($projects[$project]) && $project !== ($record['project_id'] ?? null)) {
+                    throw new RuntimeException('Choose an existing project.');
+                }
+                $values['project_id'] = $project;
+            }
+            if ($section === 'clients') {
+                $email = admin_records_text('email', 255, true);
+                if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                    throw new RuntimeException('Enter a valid email address.');
+                }
+                $values = ['name' => admin_records_text('name', 255, true), 'email' => $email, 'phone' => admin_records_text('phone', 64)];
+                $password = (string)($_POST['password'] ?? '');
+                if ($password !== '' || !$record) {
+                    if ($password === '' || strlen($password) > 72 || str_contains($password, chr(0))) {
+                        throw new RuntimeException('Enter a password of 1–72 bytes.');
+                    }
+                    $values['password_hash'] = password_hash($password, PASSWORD_DEFAULT);
+                }
+            } elseif ($section === 'access') {
+                $clientId = (int)($_POST['client_id'] ?? 0);
+                if (!$clientId || !isset($clients[$clientId])) {
+                    throw new RuntimeException('Choose an existing client.');
+                }
+                $values['client_id'] = $clientId;
+            } elseif ($section === 'status') {
+                $progress = filter_var($_POST['progress_percent'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => 100]]);
+                if ($progress === false) {
+                    throw new RuntimeException('Enter a whole progress percentage from 0 to 100.');
+                }
+                if ($record && $project !== $record['project_id']) {
+                    throw new RuntimeException('Project status belongs to the selected project.');
+                }
+                $values += [
+                    'status_label' => admin_records_text('status_label', 64, true),
+                    'progress_percent' => $progress,
+                    'start_date' => admin_records_text('start_date', 10) ?: null,
+                    'target_end_date' => admin_records_text('target_end_date', 10) ?: null,
+                    'note' => admin_records_text('note', 16000),
+                ];
+            } elseif ($section === 'payments') {
+                $amount = admin_records_text('amount', 14, true);
+                $status = $_POST['status'] ?? '';
+                if (!preg_match('/^\d{1,10}(?:\.\d{1,2})?$/D', $amount) || !in_array($status, ['paid', 'pending'], true)) {
+                    throw new RuntimeException('Enter a valid payment amount and status.');
+                }
+                $values += [
+                    'label' => admin_records_text('label', 160, true),
+                    'amount' => $amount,
+                    'status' => $status,
+                    'due_date' => admin_records_text('due_date', 10) ?: null,
+                    'paid_at' => admin_records_text('paid_at', 10) ?: null,
+                    'note' => admin_records_text('note', 255),
+                ];
+            } else {
+                $values += ['kind' => admin_records_text('kind', 64, true), 'display_name' => admin_records_text('display_name', 255, true)];
+                $file = $_FILES['file'] ?? [];
+                if (!$record || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
+                    $storedName = admin_records_store_upload($file, $uploadDir);
+                    $path = $uploadDir . '/' . $storedName;
+                    $values += ['stored_name' => $storedName, 'mime' => mime_content_type($path) ?: null, 'size_bytes' => filesize($path)];
+                }
+            }
+
+            // Table and column identifiers come from the fixed section definitions and assignments above.
+            $names = array_keys($values);
+            if ($record) {
+                $assignments = implode(', ', array_map(static fn($name) => "$name=?", $names));
+                $pdo->prepare("UPDATE $table SET $assignments WHERE $keyColumn=?")->execute([...array_values($values), $id]);
+            } else {
+                $namesSql = implode(', ', $names);
+                $placeholders = implode(', ', array_fill(0, count($names), '?'));
+                $onDuplicate = '';
+                if ($section === 'status') {
+                    $onDuplicate = ' ON DUPLICATE KEY UPDATE status_label=VALUES(status_label), progress_percent=VALUES(progress_percent), start_date=VALUES(start_date), target_end_date=VALUES(target_end_date), note=VALUES(note)';
+                } elseif ($section === 'access') {
+                    $onDuplicate = ' ON DUPLICATE KEY UPDATE id=id';
+                }
+                $pdo->prepare("INSERT INTO $table ($namesSql) VALUES ($placeholders)$onDuplicate")->execute(array_values($values));
+            }
+        }
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        admin_records_remove_upload($uploadDir, $storedName);
+        throw $e;
+    }
+
+    if ($action === 'delete' || $storedName !== '') {
+        admin_records_remove_upload($uploadDir, $oldName);
+    }
+    return $action === 'delete' ? 'Record removed.' : 'Record saved.';
+}, $sectionUrl);
+
+$rows = $pdo->query("SELECT $columns FROM $table ORDER BY $keyColumn DESC")->fetchAll();
+$edit = null;
+if (isset($_GET['edit'])) {
+    $st = $pdo->prepare("SELECT $columns FROM $table WHERE $keyColumn=?");
+    $st->execute([(string)$_GET['edit']]);
+    $edit = $st->fetch() ?: null;
 }
-
-if ($action === 'set_status') {
-  $project_id = trim((string)($_POST['project_id'] ?? ''));
-  $status_label = trim((string)($_POST['status_label'] ?? 'Ongoing'));
-  $progress = max(0, min(100, (int)($_POST['progress_percent'] ?? 0)));
-  $start = trim((string)($_POST['start_date'] ?? ''));
-  $target = trim((string)($_POST['target_end_date'] ?? ''));
-  $note = trim((string)($_POST['note'] ?? ''));
-  if ($project_id) {
-    $st = $pdo->prepare("INSERT INTO website_project_status (project_id,status_label,progress_percent,start_date,target_end_date,note)
-      VALUES (?,?,?,?,?,?)
-      ON DUPLICATE KEY UPDATE
-        status_label=VALUES(status_label),
-        progress_percent=VALUES(progress_percent),
-        start_date=VALUES(start_date),
-        target_end_date=VALUES(target_end_date),
-        note=VALUES(note)");
-    $st->execute([
-      $project_id,
-      $status_label ?: 'Ongoing',
-      $progress,
-      $start ?: null,
-      $target ?: null,
-      $note ?: null
-    ]);
-    $flash = 'Project status updated.';
-  } else $flash = 'Project is required.';
+if ($edit && isset($fields['project_id']) && !isset($projects[$edit['project_id']])) {
+    $fields['project_id'][3][$edit['project_id']] = $edit['project_id'];
 }
-
-if ($action === 'add_payment') {
-  $project_id = trim((string)($_POST['project_id'] ?? ''));
-  $due = trim((string)($_POST['due_date'] ?? ''));
-  $label = trim((string)($_POST['label'] ?? ''));
-  $amount = (float)($_POST['amount'] ?? 0);
-  $status = (string)($_POST['status'] ?? 'pending');
-  $paid_at = trim((string)($_POST['paid_at'] ?? ''));
-  $note = trim((string)($_POST['note'] ?? ''));
-  if ($project_id && $label) {
-    $st = $pdo->prepare("INSERT INTO website_project_payments (project_id,due_date,label,amount,status,paid_at,note) VALUES (?,?,?,?,?,?,?)");
-    $st->execute([$project_id, $due ?: null, $label, $amount, ($status==='paid'?'paid':'pending'), $paid_at ?: null, $note ?: null]);
-    $flash = 'Payment item added.';
-  } else $flash = 'Project and milestone label are required.';
-}
-
-if ($action === 'upload_file') {
-  $project_id = trim((string)($_POST['project_id'] ?? ''));
-  $kind = trim((string)($_POST['kind'] ?? 'Document'));
-  $display = trim((string)($_POST['display_name'] ?? ''));
-  if ($project_id && $display && !empty($_FILES['file']['name']) && is_uploaded_file($_FILES['file']['tmp_name'])) {
-    $orig = (string)$_FILES['file']['name'];
-    $ext = strtolower(pathinfo($orig, PATHINFO_EXTENSION));
-    $stored = $project_id . '_' . date('Ymd_His') . '_' . substr(bin2hex(random_bytes(4)),0,8) . ($ext?'.'.$ext:'');
-    $dest = $uploadDir . '/' . $stored;
-    if (move_uploaded_file($_FILES['file']['tmp_name'], $dest)) {
-      $mime = function_exists('mime_content_type') ? (mime_content_type($dest) ?: null) : null;
-      $size = filesize($dest) ?: null;
-      $st = $pdo->prepare("INSERT INTO website_project_files (project_id, kind, display_name, stored_name, mime, size_bytes) VALUES (?,?,?,?,?,?)");
-      $st->execute([$project_id, $kind ?: 'Document', $display, $stored, $mime, $size]);
-      $flash = 'File uploaded.';
-    } else $flash = 'Upload failed.';
-  } else $flash = 'Project, display name and a file are required.';
-}
-
-// Load clients
-$clients = $pdo->query("SELECT id,name,email,phone,created_at FROM website_clients ORDER BY created_at DESC")->fetchAll(PDO::FETCH_ASSOC);
-
-?><!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Client Portal Admin • Maorin Builders</title>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="assets/css/app.css">
-</head>
-<body class="bg-light">
-<nav class="navbar navbar-expand-lg navbar-dark bg-dark">
-  <div class="container">
-    <a class="navbar-brand" href="index.php">Maorin Builders</a>
-    <div class="ms-auto d-flex gap-2">
-      <a class="btn btn-sm btn-outline-light" href="inquiries.php">Inquiries</a>
-      <a class="btn btn-sm btn-outline-light" href="logout.php">Logout</a>
-    </div>
-  </div>
-</nav>
+$confirmations = [
+    'clients' => 'Delete this client and revoke all their project access?',
+    'access' => 'Revoke this client’s access to the project?',
+    'status' => 'Remove the saved status for this project?',
+    'payments' => 'Delete this payment schedule item?',
+    'files' => 'Delete this project file?',
+];
+$deleteLabels = ['clients' => 'Delete', 'access' => 'Revoke', 'status' => 'Clear status', 'payments' => 'Delete', 'files' => 'Delete'];
+$title = 'Client Portal Admin';
+include __DIR__ . '/templates/header.php';
+?>
 <div class="container py-4">
-  <h3 class="mb-3">Client Portal Admin</h3>
-
-  <?php if ($flash): ?>
-    <div class="alert alert-info"><?= htmlspecialchars($flash) ?></div>
-  <?php endif; ?>
-
-  <div class="row g-3">
-    <div class="col-lg-4">
-      <div class="card border-0 shadow-sm rounded-4">
+    <h1 class="h3 mb-3">Client Portal Admin</h1>
+    <nav class="nav nav-tabs mb-3" aria-label="Client portal records">
+        <?php foreach ($sections as $key => $label): ?>
+            <a class="nav-link <?= $section === $key ? 'active' : '' ?>" href="?section=<?= $key ?>"><?= admin_records_escape($label) ?></a>
+        <?php endforeach; ?>
+    </nav>
+    <?php admin_records_flash($page); ?>
+    <div class="card mb-4">
+        <div class="card-header fw-semibold"><?= $edit ? 'Edit record' : $addLabels[$section] ?></div>
         <div class="card-body">
-          <h5>Create Client</h5>
-          <form method="post" class="vstack gap-2">
-            <input type="hidden" name="action" value="create_client">
-            <input class="form-control" name="name" placeholder="Client name" required>
-            <input class="form-control" name="email" placeholder="Email" type="email" required>
-            <input class="form-control" name="phone" placeholder="Phone (optional)">
-            <input class="form-control" name="password" placeholder="Temp password" required>
-            <button class="btn btn-dark">Create</button>
-          </form>
-          <div class="small text-muted mt-2">Give the email+password to your client for login at <code>/client/login.php</code>.</div>
+            <form method="post" enctype="multipart/form-data" class="row g-3">
+                <?php admin_records_csrf(); ?>
+                <input type="hidden" name="action" value="save">
+                <input type="hidden" name="id" value="<?= admin_records_escape($edit[$keyColumn] ?? '') ?>">
+                <?php foreach ($fields as $key => $field): ?>
+                    <div class="<?= ($field[1] === 'textarea') ? 'col-12' : 'col-md-4' ?>">
+                        <?php if ($edit && $section === 'status' && $key === 'project_id'): ?>
+                            <div>Project</div>
+                            <strong><?= admin_records_escape($projects[$edit[$key]] ?? $edit[$key]) ?></strong>
+                            <input type="hidden" name="project_id" value="<?= admin_records_escape($edit[$key]) ?>">
+                        <?php else: ?>
+                            <?php admin_records_field($key, $field[0], $edit[$key] ?? $defaults[$key] ?? '', $field[1], $field[2] ?? false, $field[3] ?? []); ?>
+                        <?php endif; ?>
+                    </div>
+                <?php endforeach; ?>
+                <?php if ($section === 'clients'): ?>
+                    <div class="col-md-4"><?php admin_records_field('password', $edit ? 'New password (optional)' : 'Temporary password', '', 'password', !$edit); ?></div>
+                <?php elseif ($section === 'files'): ?>
+                    <div class="col-md-4"><?php admin_records_field('file', $edit ? 'Replacement file (optional)' : 'File', '', 'file', !$edit); ?></div>
+                <?php endif; ?>
+                <div class="col-12">
+                    <button class="btn btn-primary">Save</button>
+                    <?php if ($edit): ?><a class="btn btn-outline-secondary" href="<?= $sectionUrl ?>">Cancel</a><?php endif; ?>
+                </div>
+            </form>
         </div>
-      </div>
-
-      <div class="card border-0 shadow-sm rounded-4 mt-3">
-        <div class="card-body">
-          <h5>Assign Project Access</h5>
-          <form method="post" class="vstack gap-2">
-            <input type="hidden" name="action" value="assign_project">
-            <select class="form-select" name="client_id" required>
-              <option value="">Select client…</option>
-              <?php foreach ($clients as $c): ?>
-                <option value="<?= (int)$c['id'] ?>"><?= htmlspecialchars($c['name'].' • '.$c['email']) ?></option>
-              <?php endforeach; ?>
-            </select>
-            <select class="form-select" name="project_id" required>
-              <option value="">Select project…</option>
-              <?php foreach ($projects as $p): ?>
-                <option value="<?= htmlspecialchars($p['id']) ?>"><?= htmlspecialchars($p['title'].' ('.$p['id'].')') ?></option>
-              <?php endforeach; ?>
-            </select>
-            <button class="btn btn-dark">Assign</button>
-          </form>
-        </div>
-      </div>
     </div>
-
-    <div class="col-lg-8">
-      <div class="card border-0 shadow-sm rounded-4">
-        <div class="card-body">
-          <h5>Project Status</h5>
-          <form method="post" class="row g-2 align-items-end">
-            <input type="hidden" name="action" value="set_status">
-            <div class="col-md-4">
-              <label class="form-label">Project</label>
-              <select class="form-select" name="project_id" required>
-                <option value="">Select…</option>
-                <?php foreach ($projects as $p): ?>
-                  <option value="<?= htmlspecialchars($p['id']) ?>"><?= htmlspecialchars($p['title'].' ('.$p['id'].')') ?></option>
+    <?php if (!$rows): ?>
+        <p class="text-muted">No records yet.</p>
+    <?php else: ?>
+        <div class="table-responsive">
+            <table class="table table-striped align-middle">
+                <thead><tr>
+                    <?php foreach ($fields as $field): ?><th scope="col"><?= admin_records_escape($field[0]) ?></th><?php endforeach; ?>
+                    <th scope="col">Actions</th>
+                </tr></thead>
+                <tbody>
+                <?php foreach ($rows as $row): ?>
+                    <tr>
+                        <?php foreach ($fields as $key => $field): ?>
+                            <td><?= admin_records_escape($field[3][$row[$key]] ?? $row[$key]) ?></td>
+                        <?php endforeach; ?>
+                        <td class="text-nowrap">
+                            <a class="btn btn-sm btn-outline-primary" href="<?= $sectionUrl ?>&amp;edit=<?= urlencode((string)$row[$keyColumn]) ?>">Edit</a>
+                            <?php if ($section === 'files'): ?>
+                                <a class="btn btn-sm btn-outline-secondary" href="<?= $sectionUrl ?>&amp;download=<?= (int)$row['id'] ?>">Download</a>
+                            <?php endif; ?>
+                            <form method="post" class="d-inline" onsubmit="return confirm('<?= admin_records_escape($confirmations[$section]) ?>')">
+                                <?php admin_records_csrf(); ?>
+                                <input type="hidden" name="id" value="<?= admin_records_escape($row[$keyColumn]) ?>">
+                                <button class="btn btn-sm btn-outline-danger" name="action" value="delete"><?= $deleteLabels[$section] ?></button>
+                            </form>
+                        </td>
+                    </tr>
                 <?php endforeach; ?>
-              </select>
-            </div>
-            <div class="col-md-3">
-              <label class="form-label">Status</label>
-              <select class="form-select" name="status_label">
-                <option>Ongoing</option>
-                <option>Completed</option>
-                <option>On Hold</option>
-              </select>
-            </div>
-            <div class="col-md-2">
-              <label class="form-label">Progress %</label>
-              <input class="form-control" type="number" name="progress_percent" min="0" max="100" value="0">
-            </div>
-            <div class="col-md-3">
-              <label class="form-label">Start date</label>
-              <input class="form-control" type="date" name="start_date">
-            </div>
-            <div class="col-md-3">
-              <label class="form-label">Target end</label>
-              <input class="form-control" type="date" name="target_end_date">
-            </div>
-            <div class="col-12">
-              <label class="form-label">Note</label>
-              <textarea class="form-control" name="note" rows="2" placeholder="Optional status note visible to client"></textarea>
-            </div>
-            <div class="col-12">
-              <button class="btn btn-dark">Save Status</button>
-            </div>
-          </form>
+                </tbody>
+            </table>
         </div>
-      </div>
-
-      <div class="card border-0 shadow-sm rounded-4 mt-3">
-        <div class="card-body">
-          <h5>Upload Project File</h5>
-          <form method="post" enctype="multipart/form-data" class="row g-2 align-items-end">
-            <input type="hidden" name="action" value="upload_file">
-            <div class="col-md-4">
-              <label class="form-label">Project</label>
-              <select class="form-select" name="project_id" required>
-                <option value="">Select…</option>
-                <?php foreach ($projects as $p): ?>
-                  <option value="<?= htmlspecialchars($p['id']) ?>"><?= htmlspecialchars($p['title'].' ('.$p['id'].')') ?></option>
-                <?php endforeach; ?>
-              </select>
-            </div>
-            <div class="col-md-3">
-              <label class="form-label">Kind</label>
-              <select class="form-select" name="kind">
-                <option>Contract</option>
-                <option>Plan</option>
-                <option>Invoice</option>
-                <option>Receipt</option>
-                <option>Document</option>
-              </select>
-            </div>
-            <div class="col-md-5">
-              <label class="form-label">Display name</label>
-              <input class="form-control" name="display_name" placeholder="e.g. Contract (Signed)" required>
-            </div>
-            <div class="col-md-8">
-              <input class="form-control" type="file" name="file" required>
-            </div>
-            <div class="col-md-4">
-              <button class="btn btn-dark w-100">Upload</button>
-            </div>
-          </form>
-          <div class="small text-muted mt-2">Files are securely served via <code>/client/download.php</code> only for assigned clients.</div>
-        </div>
-      </div>
-
-      <div class="card border-0 shadow-sm rounded-4 mt-3">
-        <div class="card-body">
-          <h5>Add Payment Schedule Item</h5>
-          <form method="post" class="row g-2 align-items-end">
-            <input type="hidden" name="action" value="add_payment">
-            <div class="col-md-4">
-              <label class="form-label">Project</label>
-              <select class="form-select" name="project_id" required>
-                <option value="">Select…</option>
-                <?php foreach ($projects as $p): ?>
-                  <option value="<?= htmlspecialchars($p['id']) ?>"><?= htmlspecialchars($p['title'].' ('.$p['id'].')') ?></option>
-                <?php endforeach; ?>
-              </select>
-            </div>
-            <div class="col-md-3">
-              <label class="form-label">Due date</label>
-              <input class="form-control" type="date" name="due_date">
-            </div>
-            <div class="col-md-5">
-              <label class="form-label">Milestone label</label>
-              <input class="form-control" name="label" placeholder="e.g. 30% Downpayment" required>
-            </div>
-            <div class="col-md-3">
-              <label class="form-label">Amount</label>
-              <input class="form-control" type="number" step="0.01" name="amount" value="0">
-            </div>
-            <div class="col-md-3">
-              <label class="form-label">Status</label>
-              <select class="form-select" name="status">
-                <option value="pending">pending</option>
-                <option value="paid">paid</option>
-              </select>
-            </div>
-            <div class="col-md-3">
-              <label class="form-label">Paid at</label>
-              <input class="form-control" type="date" name="paid_at">
-            </div>
-            <div class="col-md-3">
-              <label class="form-label">Note</label>
-              <input class="form-control" name="note" placeholder="optional">
-            </div>
-            <div class="col-12">
-              <button class="btn btn-dark">Add</button>
-            </div>
-          </form>
-        </div>
-      </div>
-
-    </div>
-  </div>
-
-  <hr class="my-4">
-
-  <h5 class="mb-2">Clients</h5>
-  <div class="table-responsive">
-    <table class="table table-sm align-middle">
-      <thead><tr><th>ID</th><th>Name</th><th>Email</th><th>Phone</th><th>Created</th></tr></thead>
-      <tbody>
-      <?php foreach ($clients as $c): ?>
-        <tr>
-          <td><?= (int)$c['id'] ?></td>
-          <td><?= htmlspecialchars($c['name']) ?></td>
-          <td><?= htmlspecialchars($c['email']) ?></td>
-          <td><?= htmlspecialchars((string)$c['phone']) ?></td>
-          <td><?= htmlspecialchars(substr((string)$c['created_at'],0,10)) ?></td>
-        </tr>
-      <?php endforeach; ?>
-      </tbody>
-    </table>
-  </div>
-
+    <?php endif; ?>
 </div>
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-</body>
-</html>
+<?php include __DIR__ . '/templates/footer.php'; ?>

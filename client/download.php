@@ -23,10 +23,10 @@ if (!client_can_access_project($pdo, $client_id, $project_id)) {
 $path = __DIR__ . '/../storage/uploads/project_files/' . basename((string)$f['stored_name']);
 if (!is_file($path)) { http_response_code(404); die('Missing file on server'); }
 
-$mime = $f['mime'] ?: 'application/octet-stream';
 $disp = $f['display_name'] ?: 'download';
-header('Content-Type: ' . $mime);
+header('Content-Type: application/octet-stream');
+header('X-Content-Type-Options: nosniff');
 header('Content-Length: ' . (string)filesize($path));
-header('Content-Disposition: attachment; filename="' . str_replace('"','', $disp) . '"');
+header("Content-Disposition: attachment; filename*=UTF-8''" . rawurlencode($disp));
 readfile($path);
 exit;

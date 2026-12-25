@@ -557,6 +557,7 @@ if (!function_exists('feature_catalog')) {
                 'public_site' => 'Public Site',
             ],
             'sections' => [
+                'purchase_photo_scan' => 'Purchase Photo Scan (Experimental, admin only)',
                 'account_security' => 'Account Security',
                 'account_quick_actions' => 'Account Quick Actions',
                 'account_recent_entries' => 'Account Recent Entries',
@@ -579,7 +580,7 @@ if (!function_exists('feature_flags_defaults')) {
         $defaults = [];
         foreach (feature_catalog() as $group) {
             foreach ($group as $key => $label) {
-                $defaults[$key] = true;
+                $defaults[$key] = $key !== 'purchase_photo_scan';
             }
         }
         return $defaults;
@@ -618,6 +619,12 @@ if (!function_exists('feature_is_enabled')) {
     function feature_is_enabled(PDO $pdo, string $key): bool {
         $flags = feature_flags_get($pdo);
         return array_key_exists($key, $flags) ? (bool)$flags[$key] : true;
+    }
+}
+
+if (!function_exists('can_use_purchase_photo_scan')) {
+    function can_use_purchase_photo_scan(PDO $pdo): bool {
+        return current_user_is_admin($pdo) && feature_is_enabled($pdo, 'purchase_photo_scan');
     }
 }
 

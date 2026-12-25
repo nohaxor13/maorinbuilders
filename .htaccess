@@ -11,6 +11,7 @@
 <IfModule mod_rewrite.c>
   RewriteEngine On
   RewriteRule ^(vendor|lib|logs|templates)/ - [F,L]
+  RewriteRule ^storage/uploads/project_files(?:/|$) - [F,L,NC]
   # Allow public project photos under storage/uploads/, block the rest of storage
   RewriteRule ^storage/(?!uploads/).* - [F,L]
   RewriteRule ^(composer\.(json|lock)|config\.php|helpers\.php|google_sync\.php)$ - [F,L]

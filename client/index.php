@@ -5,8 +5,9 @@ require __DIR__ . '/../helpers.php';
 ensure_client_portal_tables($pdo);
 require_feature($pdo, 'client_portal');
 redirect_client_if_not_logged_in();
+require __DIR__ . '/../includes/website_project_choices.php';
 
-$projectsData = require __DIR__ . '/../public/data/projects.php';
+$projectsData = website_project_choices($pdo);
 
 $st = $pdo->prepare("SELECT project_id FROM website_client_projects WHERE client_id=? ORDER BY created_at DESC");
 $st->execute([(int)$_SESSION['client_id']]);
@@ -14,10 +15,11 @@ $projectIds = $st->fetchAll(PDO::FETCH_COLUMN);
 
 $my = [];
 foreach ($projectIds as $pid) {
-  foreach ($projectsData as $p) {
-    if (($p['id'] ?? '') === $pid) { $my[] = $p; break; }
+  if (isset($projectsData[$pid])) {
+    $my[] = $projectsData[$pid];
   }
 }
+
 
 include __DIR__ . '/templates/header.php';
 ?>

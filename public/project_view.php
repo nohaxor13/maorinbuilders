@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require __DIR__ . '/../config.php';
 require __DIR__ . '/../helpers.php';
+require __DIR__ . '/../includes/website_project_choices.php';
 
 ensure_content_catalog_tables($pdo);
 require_feature($pdo, 'public_site');
@@ -47,16 +48,7 @@ if (!$project) {
   }
 }
 
-$pdo->exec(
-  "CREATE TABLE IF NOT EXISTS website_project_updates (
-     id INT AUTO_INCREMENT PRIMARY KEY,
-     project_id VARCHAR(64) NOT NULL,
-     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-     title VARCHAR(160) NOT NULL,
-     note TEXT NULL,
-     photo_path VARCHAR(255) NULL
-   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-);
+ensure_website_project_updates($pdo);
 
 $updates = [];
 try {

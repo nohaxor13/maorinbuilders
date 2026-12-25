@@ -212,6 +212,23 @@ include "templates/header.php";
 <div class="card p-4">
   <h3>New Purchase Entry</h3>
 
+  <?php $photoScanEnabled = can_use_purchase_photo_scan($pdo); if ($photoScanEnabled): ?>
+  <div id="purchase-photo-scan" class="mt-3" data-csrf="<?= htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8') ?>">
+    <div class="form-text mb-2">Experimental photo scanning</div>
+    <button type="button" class="btn btn-outline-primary" data-photo-picker="purchase-camera">Take Photo</button>
+    <button type="button" class="btn btn-outline-primary" data-photo-picker="purchase-photo">Upload Photo</button>
+    <input type="file" id="purchase-camera" accept="image/jpeg,image/png" capture="environment" hidden>
+    <input type="file" id="purchase-photo" accept="image/jpeg,image/png" hidden>
+    <div class="form-text">Scan a printed receipt or invoice. Review the filled fields before saving.</div>
+    <div id="purchase-photo-status" class="mt-2" role="status" aria-live="polite"></div>
+    <details id="purchase-photo-preview" class="mt-2" hidden>
+      <summary>Review uploaded photo</summary>
+      <a id="purchase-photo-original" target="_blank" rel="noopener">Open full-size photo</a>
+      <img id="purchase-photo-image" class="d-block mt-2" style="max-width: min(100%, 560px); height: auto;" alt="Uploaded receipt or invoice">
+    </details>
+  </div>
+
+
   <?php if ($success): ?>
     <div class="alert alert-success mt-2">✅ Saved <strong>Entry #<?= (int)($saved_entry_no ?? ($_SESSION['last_purchase_id'] ?? 0)) ?></strong> — <strong><?= htmlspecialchars($saved_date ?? "") ?></strong> — <strong><?= htmlspecialchars($saved_supplier ?? "") ?></strong> — Net: <strong>₱<?= htmlspecialchars($saved_net_disp ?? "") ?></strong></div>
   <?php elseif ($already_saved): ?>
@@ -220,6 +237,7 @@ include "templates/header.php";
     <div class="alert alert-warning mt-2"><?= htmlspecialchars($error_msg) ?></div>
   <?php endif; ?>
 
+  <?php endif; ?>
   <form id="purchaseForm" method="post" class="mt-3" autocomplete="off">
     <input type="hidden" name="form_nonce" value="<?= htmlspecialchars($form_nonce ?? ($_SESSION['form_nonce'] ?? '')) ?>">
 
@@ -398,5 +416,8 @@ include "templates/header.php";
 
 <!-- One source of truth for JS -->
 <script src="assets/script.js"></script>
+<?php if ($photoScanEnabled): ?>
+<script src="assets/purchase-photo-scan.js"></script>
+<?php endif; ?>
 
 <?php include "templates/footer.php"; ?>

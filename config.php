@@ -34,40 +34,37 @@ require_once __DIR__ . '/helpers.php';
 
 ensure_site_settings_table($pdo);
 
-if (!function_exists('maintenance_mode_request_is_exempt')) {
-    function maintenance_mode_request_is_exempt(): bool {
-        $path = str_replace('\\', '/', parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH) ?? '');
-        $script = str_replace('\\', '/', $_SERVER['SCRIPT_NAME'] ?? '');
-        $target = $path !== '' ? $path : $script;
-
-        $exempt = [
-            '/config.php',
-            '/helpers.php',
-            '/maintenance.php',
-            '/login.php',
-            '/logout.php',
-            '/admin.php',
-            '/client/login.php',
-            '/client/logout.php',
-        ];
-
-        foreach ($exempt as $item) {
-            if ($target === $item || str_ends_with($target, $item)) {
-                return true;
-            }
-        }
-
-        return false;
+if (!empty($_SESSION['user_id'])) {
+    $staffId = (int)$_SESSION['user_id'];
+    $staffAccess = $pdo->prepare("SELECT u.id FROM users u
+        LEFT JOIN site_settings s ON s.setting_key = CONCAT('staff_disabled_', u.id)
+        WHERE u.id = ? AND COALESCE(s.setting_value, '0') <> '1'");
+    $staffAccess->execute([$staffId]);
+    if (!$staffAccess->fetchColumn()) {
+        unset($_SESSION['user_id'], $_SESSION['name']);
+    }
+}
+if (!empty($_SESSION['client_id'])) {
+    $clientAccess = $pdo->prepare('SELECT id FROM website_clients WHERE id=?');
+    $clientAccess->execute([(int)$_SESSION['client_id']]);
+    if (!$clientAccess->fetchColumn()) {
+        unset($_SESSION['client_id']);
     }
 }
 
-if (maintenance_mode_is_enabled($pdo) && !maintenance_mode_request_is_exempt()) {
-    $isAdmin = function_exists('current_user_is_admin') && !empty($_SESSION['user_id']) && current_user_is_admin($pdo);
-    if (!$isAdmin) {
+
+$maintenanceEnabled = maintenance_mode_is_enabled($pdo);
+if ($maintenanceEnabled) {
+    $maintenanceAdmin = current_user_is_admin($pdo);
+    // Check the executed file so nested login routes cannot inherit the exception.
+    $maintenanceLogin = realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === realpath(__DIR__ . '/login.php');
+    header('Cache-Control: no-store');
+
+    if (!$maintenanceAdmin && !$maintenanceLogin) {
         $message = maintenance_mode_message($pdo);
-        $retryAfter = (int)site_setting_get($pdo, 'maintenance_retry_after', '3600');
+        $retryAfter = max(60, (int)site_setting_get($pdo, 'maintenance_retry_after', '3600'));
         http_response_code(503);
-        header('Retry-After: ' . max(60, $retryAfter));
+        header('Retry-After: ' . $retryAfter);
         $title = 'Maintenance Mode';
         include __DIR__ . '/maintenance.php';
         exit;
