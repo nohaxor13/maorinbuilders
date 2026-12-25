@@ -139,7 +139,7 @@ for ($r = 1; $r <= $maxScan; $r++) {
   if (trim($v) === 'TOTAL') { $totalRow = $r; break; }
 }
 if ($totalRow === null) {
-  $totalRow = $dataStartRow + max(1, count($rows));
+  $totalRow = $dataStartRow + count($rows);
   $ws->setCellValue('N' . $totalRow, 'TOTAL');
 }
 
@@ -161,8 +161,7 @@ if ($needDataRows > $existingDataRows) {
 
 /* ---------- Clear data area (keeps formatting) ---------- */
 /* ✅ Clear with NULL (not TYPE_STRING) to avoid Excel repair popup */
-$displayRows = max(1, $needDataRows);
-for ($r = $dataStartRow; $r <= ($dataStartRow + $displayRows - 1); $r++) {
+for ($r = $dataStartRow; $r < $totalRow; $r++) {
   foreach (range('B','Z') as $col) {
     $ws->setCellValue($col.$r, null);
   }
@@ -220,29 +219,31 @@ foreach ($rows as $r) {
 
 /* ---------- Wrap text + auto row height for text columns ---------- */
 /* ✅ Ensures exported rows behave like the template (wrap text) */
-$lastDataRow = ($totalRow > $dataStartRow) ? ($totalRow - 1) : $dataStartRow;
+$lastDataRow = $totalRow - 1;
 
 // Columns that should wrap (edit if your template differs)
 // H=Address, I=Category, J=Description, L=Project Name, X=Account Title, AA=Remarks
 $wrapCols = ['H','I','J','L','X','AA'];
 
-foreach ($wrapCols as $col) {
-  $ws->getStyle("{$col}{$dataStartRow}:{$col}{$lastDataRow}")
-     ->getAlignment()
-     ->setWrapText(true);
-}
-
-// Auto-fit row height so the wrapped text is visible
-for ($r = $dataStartRow; $r <= $lastDataRow; $r++) {
-  $ws->getRowDimension($r)->setRowHeight(-1);
+if ($needDataRows > 0) {
+  foreach ($wrapCols as $col) {
+    $ws->getStyle("{$col}{$dataStartRow}:{$col}{$lastDataRow}")
+       ->getAlignment()
+       ->setWrapText(true);
+  }
+  for ($r = $dataStartRow; $r <= $lastDataRow; $r++) {
+    $ws->getRowDimension($r)->setRowHeight(-1);
+  }
 }
 
 /* ---------- Update TOTAL formulas ---------- */
-/* ✅ Remove U (often merged / invalid in template) */
+// Column U is unused in the export. Discard its inherited template formula.
+$ws->setCellValue('U'.$totalRow, null);
 $sumCols = ['P','Q','R','S','T','V','W','Y','Z'];
 
 foreach ($sumCols as $col) {
-  $ws->setCellValue($col.$totalRow, "=SUM({$col}{$dataStartRow}:{$col}{$lastDataRow})");
+  $value = $needDataRows > 0 ? "=SUM({$col}{$dataStartRow}:{$col}{$lastDataRow})" : 0;
+  $ws->setCellValue($col.$totalRow, $value);
 }
 
 /* ---------- Output ---------- */
@@ -265,7 +266,8 @@ try {
 
   $spreadsheet->garbageCollect();
   $writer = new Xlsx($spreadsheet);
-  $writer->setPreCalculateFormulas(false);
+  // Save cached totals so Excel can display them in Protected View.
+  $writer->setPreCalculateFormulas(true);
   $writer->save('php://output');
   exit;
 

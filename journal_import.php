@@ -5,19 +5,13 @@ declare(strict_types=1);
 ini_set('display_errors', '0');
 error_reporting(E_ALL);
 
-$LOG_PATH = __DIR__ . '/logs/journal_import.log';
-function log_err(string $msg): void {
-  global $LOG_PATH;
-  if (!is_dir(dirname($LOG_PATH))) @mkdir(dirname($LOG_PATH), 0775, true);
-  @file_put_contents($LOG_PATH, '['.date('Y-m-d H:i:s')."] $msg\n", FILE_APPEND);
-}
 function respond_json($statusCode, array $payload) {
   http_response_code($statusCode);
   header('Content-Type: application/json; charset=utf-8');
   echo json_encode($payload);
   exit;
 }
-$DEBUG = isset($_GET['debug']) && $_GET['debug'] === '1';
+
 
 require "config.php";
 require "helpers.php";
@@ -38,53 +32,113 @@ if (!$autoloadOk) {
   respond_json(500, ['ok'=>false,'message'=>'PhpSpreadsheet autoloader not found. Install phpoffice/phpspreadsheet.']);
 }
 
-use PhpOffice\PhpSpreadsheet\IOFactory;
+use PhpOffice\PhpSpreadsheet\Reader\Xlsx;
+use PhpOffice\PhpSpreadsheet\Writer\Xlsx as XlsxWriter;
 use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\Shared\Date as XlsDate;
+
+require_once __DIR__ . '/includes/purchase_journal_import.php';
+
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['template'])) {
+  header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  header('Content-Disposition: attachment; filename="Purchase Journal Import Template.xlsx"');
+  header('Cache-Control: private, no-store');
+  (new XlsxWriter(purchase_import_template()))->save('php://output');
+  exit;
+}
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
   ?>
   <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Import Journal</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css"></head>
   <body class="p-4">
-    <h3>Import Journal</h3>
-    <form method="post" enctype="multipart/form-data" class="mt-3">
+    <h3>Import Purchase Journal</h3>
+    <a class="btn btn-outline-primary" href="?template=1">Download blank Excel template</a>
+    <a class="btn btn-outline-secondary" href="purchase_list.php">Back to Purchase Journal</a>
+    <p class="mt-3">Enter one purchase per row. Use YYYY-MM-DD for dates. Reference is optional.
+      Keep the column headings. Preview first, then clear Preview only to add the purchases.</p>
+    <form method="post" enctype="multipart/form-data" class="mt-3" id="import-form">
+      <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8') ?>">
       <div class="mb-3">
         <label class="form-label">Excel file (.xlsx)</label>
         <input type="file" name="file" accept=".xlsx" class="form-control" required>
       </div>
       <div class="form-check mb-3">
         <input class="form-check-input" type="checkbox" name="dry_run" value="1" id="dryrun" checked>
-        <label class="form-check-label" for="dryrun">Dry run (preview only)</label>
+        <label class="form-check-label" for="dryrun">Preview only</label>
       </div>
       <button class="btn btn-primary" type="submit">Import</button>
-      <a class="btn btn-outline-secondary" href="?debug=1">Enable Debug</a>
+
     </form>
+    <div id="import-result" class="mt-3" role="status"></div>
+    <script>
+      const form = document.getElementById('import-form');
+      const result = document.getElementById('import-result');
+      const button = form.querySelector('button[type="submit"]');
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        result.textContent = 'Checking workbook...';
+        button.disabled = true;
+        try {
+          const response = await fetch(location.pathname, { method: 'POST', body: new FormData(form) });
+          const data = await response.json();
+          result.textContent = data.message || '';
+          const details = data.errors || data.conflicts || data.rows;
+          if (details?.length) {
+            const list = document.createElement('ul');
+            for (const item of details) {
+              const line = document.createElement('li');
+              if (item.reason) {
+                const match = item.journal_entry_id
+                  ? 'journal entry #' + item.journal_entry_id : 'Excel row ' + item.matching_excel_row;
+                line.textContent = 'Excel row ' + item.row + ': ' + item.reason + ' (' + match + ', '
+                  + item.supplier + ', ' + item.matching_date + ', ' + item.matching_total
+                  + (item.matching_reference ? ', reference ' + item.matching_reference : '') + ').';
+              } else if (item.message) {
+                line.textContent = 'Excel row ' + item.row + ': ' + item.message;
+              } else {
+                line.textContent = 'Excel row ' + item.excel_row + ': ' + item.date + ', '
+                  + item.supplier + ', total ' + item.total + (item.reference ? ', reference ' + item.reference : '');
+              }
+              list.append(line);
+            }
+            result.append(list);
+          }
+        } catch {
+          result.textContent = 'Could not read the import result. Check the Purchase Journal before retrying.';
+        } finally {
+          button.disabled = false;
+        }
+      });
+    </script>
   </body></html>
   <?php
   exit;
 }
 
+$lockHeld = false;
+$status = 200;
 try {
+  csrf_verify();
   $uid = $_SESSION['user_id'] ?? 0;
   if (!$uid) throw new Exception("Unauthorized.");
 
   if (empty($_FILES['file']) || !empty($_FILES['file']['error'])) {
     $err = $_FILES['file']['error'] ?? 0;
-    throw new Exception($err ? "Upload error code {$err}." : "No file uploaded.");
+    throw new InvalidArgumentException($err ? "Upload error code {$err}." : "No file uploaded.");
   }
   $tmp = $_FILES['file']['tmp_name'];
-  if (!is_uploaded_file($tmp)) throw new Exception("Upload failed.");
+  if (!is_uploaded_file($tmp)) throw new InvalidArgumentException("Upload failed.");
 
   $dryRun = isset($_POST['dry_run']) && $_POST['dry_run'] === '1';
 
   // ---- load workbook ----
   try {
-    $spreadsheet = IOFactory::load($tmp);
+    $spreadsheet = (new Xlsx())->load($tmp);
   } catch (Throwable $e) {
-    throw new Exception("Failed to read Excel. Ensure PHP 'zip' extension is enabled. Inner: ".$e->getMessage());
+    throw new InvalidArgumentException("Could not read the workbook. Upload a valid .xlsx file.");
   }
-  $sheet = $spreadsheet->getActiveSheet();
+  $sheet = $spreadsheet->getSheetByName('Purchase Journal') ?? $spreadsheet->getActiveSheet();
 
   // ---- helpers (A1 addressing) ----
   $highestCol = $sheet->getHighestColumn();
@@ -98,15 +152,6 @@ try {
     $addr = Coordinate::stringFromColumnIndex($col) . $row;
     return $sheet->getCell($addr)->getCalculatedValue();
   };
-  $toNumber = function($v): float {
-    if (is_numeric($v)) return (float)$v;
-    $s = trim((string)$v);
-    $neg = ($s !== '' && $s[0] === '(' && substr($s, -1) === ')');
-    if ($neg) $s = trim($s, '()');
-    $s = str_replace([',',' '], '', $s);
-    return is_numeric($s) ? ($neg ? -(float)$s : (float)$s) : 0.0;
-  };
-
   // ---- detect header top row (looks for DATE + SUPPLIER in same row) ----
   $headerTopRow = null;
   for ($r = 1; $r <= 80; $r++) {
@@ -119,16 +164,25 @@ try {
     foreach ($vals as $v) { if (strpos($v, 'SUPPLIER') !== false) { $hasSupplier = true; break; } }
     if ($hasDate && $hasSupplier) { $headerTopRow = $r; break; }
   }
-  if (!$headerTopRow) throw new Exception("Could not locate header row; please use the reference layout.");
+  if (!$headerTopRow) throw new InvalidArgumentException("Could not find the Date and Supplier headings. Use the blank template.");
 
-  $headerBottomRow = $headerTopRow + 1;
-  $firstDataRow    = $headerTopRow + 2;
+  // The existing report layout uses grouped headers above its detail columns.
+  $grouped = false;
+  for ($c = 1; $c <= $highestIdx; $c++) {
+    $heading = strtolower(preg_replace('/\s+/', '', (string)$cellValue($c, $headerTopRow)));
+    if (in_array($heading, ['debit', 'sundry'], true)
+        && trim((string)$cellValue($c, $headerTopRow + 1)) !== '') {
+      $detail = strtolower(trim((string)$cellValue($c, $headerTopRow + 1)));
+      $grouped = $grouped || in_array($detail, ['input vat', 'account title', 'direct materials'], true);
+    }
+  }
+  $firstDataRow = $headerTopRow + ($grouped ? 2 : 1);
 
   // ---- build two-line header keys ----
   $colKeys = [];
   for ($c = 1; $c <= $highestIdx; $c++) {
     $top = trim((string)$cellValue($c, $headerTopRow));
-    $sub = trim((string)$cellValue($c, $headerBottomRow));
+    $sub = $grouped ? trim((string)$cellValue($c, $headerTopRow + 1)) : '';
     $key = $top && $sub ? ($top.' / '.$sub) : ($top ?: $sub);
     $key = preg_replace('/\s+/', ' ', $key);
     $colKeys[$c] = $key;
@@ -159,6 +213,8 @@ try {
     'project id' => null,
     'project name' => 'project_name',
     'reference' => 'reference',
+    'invoice no' => 'reference',
+    'receipt no' => 'reference',
     'payment terms' => null,
     'remarks' => 'remarks',
     'remarks ' => 'remarks',
@@ -261,116 +317,145 @@ try {
     $debugHeaders[] = ['col'=>$c,'raw'=>$colKeys[$c] ?? '', 'norm'=>$norm((string)($colKeys[$c] ?? '')), 'field'=>$colToField[$c] ?? null];
   }
 
-  // ---- prepare insert ----
-  $ins = $pdo->prepare("
-    INSERT INTO purchase_entries
-      (user_id, date, supplier, ref_page, tin, vat_nvat, address, category, description,
-       project_name, reference, input_vat, vatable, non_vat, total, freight_handling, cash,
-       account_title, debit, credit, remarks)
-    VALUES
-      (:uid,:date,:supplier,:ref_page,:tin,:vat_nvat,:address,:category,:description,
-       :project_name,:reference,:input_vat,:vatable,:non_vat,:total,:freight_handling,:cash,
-       :account_title,:debit,:credit,:remarks)
-  ");
+  $mappedFields = array_filter($colToField);
+  foreach (['date', 'supplier', 'total'] as $required) {
+    if (!in_array($required, $mappedFields, true)) {
+      throw new InvalidArgumentException('Missing column: ' . PURCHASE_IMPORT_HEADERS[$required] . '. Use the blank template.');
+    }
+  }
+  if (count($mappedFields) !== count(array_unique($mappedFields))) {
+    throw new InvalidArgumentException('More than one column maps to the same field. Use the blank template.');
+  }
 
-  $inserted = 0; $skipped = 0; $preview = []; $emptyRun = 0;
-  $lastDate = null; // carry-forward
-
-  for ($r = $firstDataRow, $last = $sheet->getHighestRow(); $r <= $last; $r++) {
-    // stop after several blank lines
-    $dateB_raw = trim((string)$cellValue(2, $r));
-    $suppC_raw = trim((string)$cellValue(3, $r));
-    if ($dateB_raw === '' && $suppC_raw === '') {
-      if (++$emptyRun >= 8) break;
+  $errors = [];
+  $rows = [];
+  $lastDate = null;
+  for ($r = $firstDataRow, $last = $sheet->getHighestDataRow(); $r <= $last; $r++) {
+    $values = [];
+    foreach ($mappedFields as $c => $field) {
+      $values[$field] = trim((string)$cellCalc($c, $r));
+    }
+    if (!array_filter($values, static fn (string $value): bool => $value !== '')) {
       continue;
-    } else { $emptyRun = 0; }
+    }
+    if ($grouped && $r <= $firstDataRow + 1 && $values['date'] === '' && $values['supplier'] === ''
+        && (in_array('Registered Name', $values, true) || in_array('Project ID', $values, true))) {
+      continue;
+    }
+    if ($grouped && $values['date'] === '' &&
+        preg_match('/^(?:grand\s+)?(?:sub\s*)?total:?$/i', $values['supplier'])) {
+      continue;
+    }
 
-    $rec = [
-      'date'=>null,'supplier'=>null,'ref_page'=>null,'tin'=>null,'vat_nvat'=>null,'address'=>null,
-      'category'=>null,'description'=>null,'project_name'=>null,'reference'=>null,
-      'input_vat'=>0,'vatable'=>0,'non_vat'=>0,'total'=>0,'freight_handling'=>0,'cash'=>0,
-      'account_title'=>null,'debit'=>0,'credit'=>0,'remarks'=>null
-    ];
-
-    for ($c = 1; $c <= $highestIdx; $c++) {
-      $field = $colToField[$c] ?? null;
-      if ($field === null) continue;
-
-      $val = $cellCalc($c, $r);
-
-      if (in_array($field, ['input_vat','vatable','non_vat','total','freight_handling','cash','debit','credit'], true)) {
-        $rec[$field] = $toNumber($val);
-      } elseif ($field === 'date') {
-        if (is_numeric($val)) {
-          $rec['date'] = XlsDate::excelToDateTimeObject($val)->format('Y-m-d');
-        } else {
-          $ts = strtotime((string)$val);
-          $rec['date'] = $ts ? date('Y-m-d', $ts) : null;
+    try {
+      $record = array_fill_keys(array_keys(PURCHASE_IMPORT_HEADERS), null);
+      foreach ($values as $field => $value) {
+        $record[$field] = $value !== '' ? $value : null;
+      }
+      foreach (PURCHASE_IMPORT_AMOUNTS as $field) {
+        try {
+          $record[$field] = purchase_import_amount($grouped && $record[$field] === '-' ? null : $record[$field]);
+        } catch (InvalidArgumentException $e) {
+          throw new InvalidArgumentException(PURCHASE_IMPORT_HEADERS[$field] . ': ' . $e->getMessage());
         }
-      } else {
-        $rec[$field] = trim((string)$val);
       }
-    }
 
-    // carry-forward empty date
-    if (!$rec['date']) {
-      if ($dateB_raw !== '') {
-        $ts = strtotime($dateB_raw);
-        if ($ts) $rec['date'] = date('Y-m-d', $ts);
+      $rawDate = $values['date'];
+      $date = null;
+      if ($rawDate === '' && $grouped) {
+        $date = $lastDate;
+      } elseif (is_numeric($rawDate) && (float)$rawDate >= 1 && (float)$rawDate < 2958466) {
+        $date = XlsDate::excelToDateTimeObject((float)$rawDate)->format('Y-m-d');
+      } elseif (preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $rawDate, $parts)
+          && checkdate((int)$parts[2], (int)$parts[3], (int)$parts[1])) {
+        $date = $rawDate;
+      } elseif ($grouped && preg_match('~^(\d{1,2})/(\d{1,2})/(\d{4})$~D', $rawDate, $parts)
+          && checkdate((int)$parts[1], (int)$parts[2], (int)$parts[3])) {
+        $date = sprintf('%04d-%02d-%02d', $parts[3], $parts[1], $parts[2]);
       }
-      if (!$rec['date'] && $lastDate) $rec['date'] = $lastDate;
-    }
-    if ($rec['date']) $lastDate = $rec['date'];
-
-    // skip total/subtotal summary rows
-    $joined = strtoupper(trim(($rec['supplier'] ?? '').' '.($rec['category'] ?? '').' '.($rec['description'] ?? '').' '.($rec['account_title'] ?? '')));
-    $isTotalRow = (bool)preg_match('/\b(TOTAL|GRAND\s+TOTAL|SUBTOTAL)\b/', $joined);
-    if ($isTotalRow) {
-      if ($dryRun) $preview[] = $rec + ['_skip_reason' => 'total/subtotal row'];
-      else $skipped++;
-      continue;
-    }
-
-    // require a date (after carry-forward)
-    if (!$rec['date']) {
-      if ($dryRun) $preview[] = $rec + ['_skip_reason' => 'missing date after carry-forward'];
-      else $skipped++;
-      continue;
-    }
-
-    // optional: skip visually empty lines
-    $hasAnyAmount = ($rec['input_vat'] + $rec['vatable'] + $rec['non_vat'] + $rec['total'] + $rec['freight_handling'] + $rec['cash'] + $rec['debit'] + $rec['credit']) != 0;
-    if (!$hasAnyAmount && trim((string)$rec['description']) === '' && trim((string)$rec['supplier']) === '') {
-      if ($dryRun) $preview[] = $rec + ['_skip_reason' => 'empty line'];
-      else $skipped++;
-      continue;
-    }
-
-    if ($dryRun) {
-      $preview[] = $rec;
-    } else {
-      $ins->execute([
-        ':uid'=>$uid, ':date'=>$rec['date'], ':supplier'=>$rec['supplier'], ':ref_page'=>$rec['ref_page'],
-        ':tin'=>$rec['tin'], ':vat_nvat'=>$rec['vat_nvat'], ':address'=>$rec['address'], ':category'=>$rec['category'],
-        ':description'=>$rec['description'], ':project_name'=>$rec['project_name'], ':reference'=>$rec['reference'],
-        ':input_vat'=>$rec['input_vat'], ':vatable'=>$rec['vatable'], ':non_vat'=>$rec['non_vat'], ':total'=>$rec['total'],
-        ':freight_handling'=>$rec['freight_handling'], ':cash'=>$rec['cash'],
-        ':account_title'=>$rec['account_title'], ':debit'=>$rec['debit'], ':credit'=>$rec['credit'], ':remarks'=>$rec['remarks'],
-      ]);
-      $inserted++;
+      if ($date === null && $grouped && preg_match('/^\d{1,2} [A-Za-z]+ \d{4}$/D', $rawDate)) {
+        $formatted = DateTimeImmutable::createFromFormat('!j F Y', $rawDate);
+        if ($formatted && $formatted->format('j F Y') === ltrim($rawDate, '0')) {
+          $date = $formatted->format('Y-m-d');
+        }
+      }
+      if ($date === null) {
+        throw new InvalidArgumentException('Enter a valid date as YYYY-MM-DD.');
+      }
+      $lastDate = $record['date'] = $date;
+      if ($record['supplier'] === null || $values['total'] === '') {
+        throw new InvalidArgumentException('Supplier and Total are required.');
+      }
+      if ($record['vat_nvat'] !== null && !in_array($record['vat_nvat'], ['VAT', 'NonVAT'], true)) {
+        throw new InvalidArgumentException('VAT / NVAT must be VAT or NonVAT.');
+      }
+      foreach (['ref_page' => 120, 'tin' => 120, 'supplier' => 255, 'address' => 255,
+                'category' => 255, 'project_name' => 255, 'reference' => 255, 'account_title' => 255] as $field => $max) {
+        if (mb_strlen($record[$field] ?? '', 'UTF-8') > $max) {
+          throw new InvalidArgumentException(PURCHASE_IMPORT_HEADERS[$field] . " exceeds $max characters.");
+        }
+      }
+      $rows[$r] = $record;
+    } catch (InvalidArgumentException $e) {
+      $errors[] = ['row' => $r, 'message' => $e->getMessage()];
     }
   }
 
-  respond_json(200, [
-    'ok'=>true,
-    'dry_run'=>$dryRun,
-    'inserted'=>$inserted,
-    'skipped'=>$skipped,
-    'rows'=>$dryRun?$preview:null,
-    'headers'=>($dryRun || $DEBUG) ? $debugHeaders : null
-  ]);
+  if ($errors) {
+    $status = 422;
+    $result = ['ok' => false, 'inserted' => 0, 'message' => 'Fix the rows below. No purchases were saved.', 'errors' => $errors];
+  } else {
+    if (!$rows) {
+      throw new InvalidArgumentException('The workbook contains no purchase rows.');
+    }
+    if (!$dryRun) {
+      $lockHeld = (int)$pdo->query("SELECT GET_LOCK(CONCAT(DATABASE(), ':purchase_journal_import'), 10)")->fetchColumn() === 1;
+      if (!$lockHeld) {
+        throw new InvalidArgumentException('Another import is running. Try again shortly.');
+      }
+      $pdo->beginTransaction();
+    }
 
+    $conflicts = purchase_import_conflicts($pdo, $rows);
+    if ($conflicts) {
+      $status = 409;
+      $result = ['ok' => false, 'inserted' => 0,
+        'message' => 'Import stopped for duplicate review. No purchases were saved.', 'conflicts' => $conflicts];
+    } elseif ($dryRun) {
+      $preview = [];
+      foreach ($rows as $number => $record) {
+        $preview[] = $record + ['excel_row' => $number];
+      }
+      $result = ['ok' => true, 'dry_run' => true, 'inserted' => 0,
+        'message' => count($rows) . ' purchases ready to import. No purchases were saved.',
+        'rows' => $preview, 'headers' => $debugHeaders];
+    } else {
+      $fields = array_keys(PURCHASE_IMPORT_HEADERS);
+      $names = implode(', ', array_map(static fn (string $field): string => chr(96) . $field . chr(96), $fields));
+      $parameters = implode(', ', array_map(static fn (string $field): string => ":$field", $fields));
+      $insert = $pdo->prepare("INSERT INTO purchase_entries (user_id, $names) VALUES (:user_id, $parameters)");
+      foreach ($rows as $record) {
+        $insert->execute($record + ['user_id' => $uid]);
+      }
+      $pdo->commit();
+      $result = ['ok' => true, 'dry_run' => false, 'inserted' => count($rows),
+        'message' => count($rows) . ' purchases added to the Purchase Journal.'];
+    }
+  }
+} catch (InvalidArgumentException $e) {
+  $status = 422;
+  $result = ['ok' => false, 'inserted' => 0, 'message' => $e->getMessage()];
 } catch (Throwable $e) {
-  log_err($e->getMessage()."\n".$e->getTraceAsString());
-  respond_json(500, ['ok'=>false,'message'=>$e->getMessage(),'trace'=>$DEBUG?$e->getTraceAsString():null]);
+  $status = 500;
+  error_log('Purchase Journal import failed (' . get_class($e) . ').');
+  $result = ['ok' => false, 'inserted' => 0, 'message' => 'The import could not be completed. No purchases were saved.'];
+} finally {
+  if ($pdo->inTransaction()) {
+    $pdo->rollBack();
+  }
+  if ($lockHeld) {
+    $pdo->query("SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':purchase_journal_import'))");
+  }
 }
+
+respond_json($status, $result);

@@ -9,3 +9,20 @@ storage/uploads/**/*.gif
 storage/uploads/**/*.webp
 storage/uploads/**/*.bmp
 storage/uploads/**/*.svg
+
+# Local database dumps, business exports, and runtime data
+*.sql
+*_backup_*.sql
+*.csv
+*.xlsx
+*.xls
+/backups/
+/exports/
+/logs/
+/storage/uploads/
+
+# Versioned application schema and migrations
+!/init.sql
+!/database/migrations/*.sql
+!/database/patches/*.sql
+!/sql/*.sql
