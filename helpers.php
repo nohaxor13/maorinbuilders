@@ -424,7 +424,10 @@ if (!function_exists('ensure_content_catalog_tables')) {
 
 if (!function_exists('log_staff_activity')) {
     function log_staff_activity(PDO $pdo, int $userId, string $action, ?string $details = null, ?int $actorId = null): void {
-        ensure_staff_activity_log_table($pdo);
+        // The admin bootstrap creates the table before staff write transactions begin.
+        if (!$pdo->inTransaction()) {
+            ensure_staff_activity_log_table($pdo);
+        }
         $st = $pdo->prepare("INSERT INTO staff_activity_log (user_id, actor_id, action, details) VALUES (?, ?, ?, ?)");
         $st->execute([$userId, $actorId, $action, $details]);
     }
@@ -587,10 +590,8 @@ if (!function_exists('feature_flags_defaults')) {
     }
 }
 
-if (!function_exists('feature_flags_get')) {
-    function feature_flags_get(PDO $pdo): array {
-        ensure_site_settings_table($pdo);
-        $raw = (string)site_setting_get($pdo, 'feature_flags', '');
+if (!function_exists('feature_flags_decode')) {
+    function feature_flags_decode(string $raw): array {
         $decoded = json_decode($raw, true);
         $flags = feature_flags_defaults();
         if (is_array($decoded)) {
@@ -601,6 +602,12 @@ if (!function_exists('feature_flags_get')) {
             }
         }
         return $flags;
+    }
+}
+
+if (!function_exists('feature_flags_get')) {
+    function feature_flags_get(PDO $pdo): array {
+        return feature_flags_decode((string)site_setting_get($pdo, 'feature_flags', ''));
     }
 }
 

@@ -108,7 +108,7 @@ include __DIR__ . '/templates/header.php';
     </div>
   </div>
 
-  <h2 class="h5">Pending</h2>
+  <h2 id="pending" class="h5" style="scroll-margin-top: 5rem;">Pending</h2>
   <?php if (!$pending): ?>
     <div class="text-muted mb-4">No pending testimonials.</div>
   <?php else: ?>

@@ -13,12 +13,8 @@ ensure_roles_permissions_tables($pdo);
 ensure_staff_profiles_table($pdo);
 ensure_staff_activity_log_table($pdo);
 ensure_content_catalog_tables($pdo);
-
-$currentAdminId = (int)($_SESSION['user_id'] ?? 0);
-$flashError = (string)($_SESSION['admin_flash_error'] ?? '');
-$flashSuccess = (string)($_SESSION['admin_flash_success'] ?? '');
-unset($_SESSION['admin_flash_error'], $_SESSION['admin_flash_success']);
-$maintenanceSaved = false;
+require __DIR__ . '/includes/admin_catalog.php';
+require __DIR__ . '/includes/admin_staff.php';
 
 $projectUploadDir = __DIR__ . '/storage/uploads/projects';
 if (!is_dir($projectUploadDir)) {
@@ -124,9 +120,14 @@ if (!function_exists('admin_project_payload_json')) {
 }
 
 if (!function_exists('admin_set_flash_and_redirect')) {
-  function admin_set_flash_and_redirect(string $type, string $message, string $tab = '#tab-overview'): void {
+  function admin_set_flash_and_redirect(string $type, string $message, string $tab): void {
     $_SESSION[$type === 'error' ? 'admin_flash_error' : 'admin_flash_success'] = $message;
-    header('Location: admin.php' . $tab);
+    $location = match ($tab) {
+      '#tab-content' => admin_catalog_url(),
+      '#tab-staff' => admin_staff_url(),
+      default => 'admin.php' . $tab,
+    };
+    header('Location: ' . $location);
     exit;
   }
 }
@@ -185,33 +186,108 @@ if (!function_exists('admin_sync_project_gallery')) {
     return $paths;
   }
 }
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['project_gallery'])) {
+  header('Content-Type: text/html; charset=UTF-8');
+  header('Cache-Control: no-store');
+  $projectId = filter_input(INPUT_GET, 'project_gallery', FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+  $project = $projectId ? admin_find_project($pdo, $projectId, '') : null;
+  if (!$project) {
+    http_response_code(404);
+    exit;
+  }
+
+  $stmt = $pdo->prepare("SELECT id, path, created_at FROM website_project_media
+                         WHERE project_id = ? AND media_type = 'gallery'
+                         ORDER BY created_at DESC, id DESC");
+  $stmt->execute([$projectId]);
+  $gallery = $stmt->fetchAll();
+  if (!$gallery && !empty($project['gallery'])) {
+    $decoded = json_decode($project['gallery'], true);
+    $paths = is_array($decoded) ? $decoded : preg_split('/[\r\n,]+/', $project['gallery']);
+    foreach ($paths as $image) {
+      $path = is_array($image) ? ($image['path'] ?? '') : $image;
+      if (is_string($path) && trim($path) !== '') {
+        $gallery[] = ['path' => $path];
+      }
+    }
+  }
+  require __DIR__ . '/views/admin_project_gallery.php';
+  exit;
+}
+
+require __DIR__ . '/includes/admin_audit.php';
+ensure_admin_audit_table($pdo);
+
+$currentAdminId = (int)($_SESSION['user_id'] ?? 0);
+$flashError = (string)($_SESSION['admin_flash_error'] ?? '');
+$flashSuccess = (string)($_SESSION['admin_flash_success'] ?? '');
+unset($_SESSION['admin_flash_error'], $_SESSION['admin_flash_success']);
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
   try {
     csrf_verify();
 
     $action = (string)($_POST['action'] ?? '');
     if ($action === 'save_maintenance') {
-      $maintenanceMode = !empty($_POST['maintenance_mode']) ? '1' : '0';
-      $maintenanceMessage = trim((string)($_POST['maintenance_message'] ?? ''));
-      if ($maintenanceMessage === '') {
-        $maintenanceMessage = 'We are currently doing maintenance. Please check back later.';
+      $defaultMessage = 'We are currently doing maintenance. Please check back later.';
+      $settings = [
+        'maintenance_mode' => !empty($_POST['maintenance_mode']) ? '1' : '0',
+        'maintenance_message' => trim((string)($_POST['maintenance_message'] ?? '')),
+      ];
+      if ($settings['maintenance_message'] === '') {
+        $settings['maintenance_message'] = $defaultMessage;
       }
-      site_setting_set($pdo, 'maintenance_mode', $maintenanceMode);
-      site_setting_set($pdo, 'maintenance_message', $maintenanceMessage);
+      $defaults = ['maintenance_mode' => '0', 'maintenance_message' => $defaultMessage];
       if (isset($_POST['maintenance_retry_after'])) {
-        $retryAfter = (string)max(60, (int)$_POST['maintenance_retry_after']);
-        site_setting_set($pdo, 'maintenance_retry_after', $retryAfter);
+        $settings['maintenance_retry_after'] = (string)max(60, (int)$_POST['maintenance_retry_after']);
+        $defaults['maintenance_retry_after'] = '3600';
       }
-      $maintenanceSaved = true;
-      $flashSuccess = 'Maintenance settings updated.';
+
+      $pdo->beginTransaction();
+      $before = admin_audit_lock_settings($pdo, $defaults);
+      $labels = [
+        'maintenance_mode' => 'Maintenance mode',
+        'maintenance_message' => 'Maintenance message',
+        'maintenance_retry_after' => 'Retry after (seconds)',
+      ];
+      $changes = [];
+      foreach ($settings as $key => $value) {
+        if ($value === $before[$key]) {
+          continue;
+        }
+        $oldLabel = $before[$key];
+        $newLabel = $value;
+        if ($key === 'maintenance_mode') {
+          $oldLabel = $oldLabel === '1' ? 'Enabled' : 'Disabled';
+          $newLabel = $newLabel === '1' ? 'Enabled' : 'Disabled';
+        }
+        $changes[] = "{$labels[$key]}: $oldLabel → $newLabel";
+      }
+      admin_audit_write_settings($pdo, $settings);
+      admin_audit_record($pdo, $currentAdminId, 'maintenance', 'Maintenance settings', $changes);
+      $pdo->commit();
+      admin_set_flash_and_redirect('success', 'Maintenance settings updated.', '#tab-maintenance');
     } elseif ($action === 'save_feature_flags') {
       $incoming = (array)($_POST['features'] ?? []);
       $flags = feature_flags_defaults();
       foreach ($flags as $key => $_default) {
         $flags[$key] = !empty($incoming[$key]);
       }
-      feature_flags_set($pdo, $flags);
-      $flashSuccess = 'Feature toggles updated.';
+
+      $pdo->beginTransaction();
+      $before = feature_flags_decode(admin_audit_lock_settings($pdo, ['feature_flags' => ''])['feature_flags']);
+      $catalog = feature_catalog();
+      $labels = $catalog['modules'] + $catalog['sections'];
+      $changes = [];
+      foreach ($flags as $key => $enabled) {
+        if ($enabled !== $before[$key]) {
+          $changes[] = "{$labels[$key]} ($key): " . ($enabled ? 'Off → On' : 'On → Off');
+        }
+      }
+      admin_audit_write_settings($pdo, ['feature_flags' => json_encode($flags, JSON_THROW_ON_ERROR)]);
+      admin_audit_record($pdo, $currentAdminId, 'feature_flags', 'Feature toggles', $changes);
+      $pdo->commit();
+      admin_set_flash_and_redirect('success', 'Feature toggles updated.', '#tab-features');
     } elseif ($action === 'create_role') {
       $slug = strtolower(trim((string)($_POST['slug'] ?? '')));
       $name = trim((string)($_POST['name'] ?? ''));
@@ -234,6 +310,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
           $permStmt->execute([$slug, $permission]);
         }
       }
+      $changes = ['Role created.', ...admin_audit_permission_changes([], admin_audit_role_permissions($pdo, $slug))];
+      admin_audit_record($pdo, $currentAdminId, 'role_permissions', "$name ($slug)", $changes);
       $pdo->commit();
       admin_set_flash_and_redirect('success', 'Role created.', '#tab-roles');
     } elseif ($action === 'update_role') {
@@ -243,13 +321,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       if ($slug === '' || $name === '') {
         throw new RuntimeException('Role slug and name are required.');
       }
-      $roleStmt = $pdo->prepare("SELECT is_system FROM roles WHERE slug = ? LIMIT 1");
+      $pdo->beginTransaction();
+      $roleStmt = $pdo->prepare("SELECT name, is_system FROM roles WHERE slug = ? FOR UPDATE");
       $roleStmt->execute([$slug]);
-      $isSystem = (int)$roleStmt->fetchColumn();
-      if ($isSystem && in_array($slug, ['admin', 'staff', 'accounting', 'warehouse'], true) === false) {
+      $role = $roleStmt->fetch();
+      if (!$role || strcasecmp($slug, 'admin') === 0 ||
+          ($role['is_system'] && !in_array($slug, ['staff', 'accounting', 'warehouse'], true))) {
         throw new RuntimeException('This role cannot be edited.');
       }
-      $pdo->beginTransaction();
+      $before = admin_audit_role_permissions($pdo, $slug);
       $st = $pdo->prepare("UPDATE roles SET name = ? WHERE slug = ?");
       $st->execute([$name, $slug]);
       $del = $pdo->prepare("DELETE FROM role_permissions WHERE role_slug = ?");
@@ -260,17 +340,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
           $permStmt->execute([$slug, $permission]);
         }
       }
+      $changes = admin_audit_permission_changes($before, admin_audit_role_permissions($pdo, $slug));
+      if ($name !== $role['name']) {
+        $changes[] = "Role name: {$role['name']} → $name";
+      }
+      admin_audit_record($pdo, $currentAdminId, 'role_permissions', "$name ($slug)", $changes);
       $pdo->commit();
       admin_set_flash_and_redirect('success', 'Role updated.', '#tab-roles');
     } elseif ($action === 'delete_role') {
       $slug = trim((string)($_POST['slug'] ?? ''));
-      if (in_array($slug, ['admin', 'staff', 'accounting', 'warehouse'], true)) {
-        throw new RuntimeException('Core roles cannot be deleted.');
-      }
       $pdo->beginTransaction();
+      $roleStmt = $pdo->prepare("SELECT name, is_system FROM roles WHERE slug = ? FOR UPDATE");
+      $roleStmt->execute([$slug]);
+      $role = $roleStmt->fetch();
+      if (!$role || $role['is_system']) {
+        throw new RuntimeException('Only an existing custom role can be deleted.');
+      }
+      $changes = ['Role deleted.', ...admin_audit_permission_changes(admin_audit_role_permissions($pdo, $slug), [])];
       $pdo->prepare("DELETE FROM role_permissions WHERE role_slug = ?")->execute([$slug]);
       $pdo->prepare("DELETE FROM roles WHERE slug = ?")->execute([$slug]);
       $pdo->prepare("UPDATE user_roles SET role = 'staff' WHERE role = ?")->execute([$slug]);
+      admin_audit_record($pdo, $currentAdminId, 'role_permissions', "{$role['name']} ($slug)", $changes);
       $pdo->commit();
       admin_set_flash_and_redirect('success', 'Role deleted.', '#tab-roles');
     } elseif ($action === 'create_staff') {
@@ -320,7 +410,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       log_staff_activity($pdo, $userId, 'role_assigned', 'Initial role set to ' . $role . '.', $currentAdminId ?: null);
 
       $pdo->commit();
-      $flashSuccess = 'Staff account created.';
+      admin_set_flash_and_redirect('success', 'Staff account created.', '#tab-staff');
     } elseif ($action === 'update_role') {
       $userId = (int)($_POST['user_id'] ?? 0);
       $role = trim((string)($_POST['role'] ?? 'staff'));
@@ -398,7 +488,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       $profileStmt->execute([$userId, $jobTitle ?: null, $department ?: null, $phone ?: null, $address ?: null, $bio ?: null]);
       log_staff_activity($pdo, $userId, 'staff_updated', 'Staff record updated by admin.', $currentAdminId ?: null);
       $pdo->commit();
-      $flashSuccess = 'Staff details updated.';
+      admin_set_flash_and_redirect('success', 'Staff details updated.', '#tab-staff');
     } elseif ($action === 'set_staff_access') {
       $userId = (int)($_POST['user_id'] ?? 0);
       $enabled = (string)($_POST['enabled'] ?? '');
@@ -423,7 +513,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       $stmt = $pdo->prepare("UPDATE users SET password_hash = ? WHERE id = ?");
       $stmt->execute([password_hash($password, PASSWORD_DEFAULT), $userId]);
       log_staff_activity($pdo, $userId, 'password_reset', 'Password reset by admin.', $currentAdminId ?: null);
-      $flashSuccess = 'Password reset.';
+      admin_set_flash_and_redirect('success', 'Password reset.', '#tab-staff');
     } elseif ($action === 'save_service') {
       $id = (int)($_POST['id'] ?? 0);
       $slug = trim((string)($_POST['slug'] ?? ''));
@@ -447,13 +537,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
            timeline_text = VALUES(timeline_text)"
       );
       $st->execute([$id ?: null, $slug, $name, $desc, $href ?: null, $range ?: null, $timeline ?: null]);
-      $flashSuccess = 'Service saved.';
+      admin_set_flash_and_redirect('success', 'Service saved.', '#tab-content');
     } elseif ($action === 'delete_service') {
       $id = (int)($_POST['id'] ?? 0);
       if ($id > 0) {
         $st = $pdo->prepare("DELETE FROM website_services WHERE id = ?");
         $st->execute([$id]);
-        $flashSuccess = 'Service deleted.';
+        admin_set_flash_and_redirect('success', 'Service deleted.', '#tab-content');
       }
     } elseif ($action === 'save_project') {
       $id = (int)($_POST['id'] ?? 0);
@@ -571,7 +661,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       if ($projectId > 0 && $galleryChanged) {
         admin_sync_project_gallery($pdo, $projectId);
       }
-      admin_set_flash_and_redirect('success', 'Project saved.');
+      admin_set_flash_and_redirect('success', 'Project saved.', '#tab-content');
     } elseif ($action === 'delete_project') {
       $id = (int)($_POST['id'] ?? 0);
       if ($id > 0) {
@@ -583,7 +673,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         admin_delete_project_image_file((string)($projMedia['after_image'] ?? null));
         $st = $pdo->prepare("DELETE FROM website_projects WHERE id = ?");
         $st->execute([$id]);
-        admin_set_flash_and_redirect('success', 'Project deleted.');
+        admin_set_flash_and_redirect('success', 'Project deleted.', '#tab-content');
       }
     } elseif ($action === 'delete_project_media') {
       $mediaId = (int)($_POST['media_id'] ?? 0);
@@ -597,7 +687,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
           $del = $pdo->prepare("DELETE FROM website_project_media WHERE id = ?");
           $del->execute([(int)$media['id']]);
           admin_sync_project_gallery($pdo, $projectId);
-          admin_set_flash_and_redirect('success', 'Media item deleted.');
+          admin_set_flash_and_redirect('success', 'Media item deleted.', '#tab-content');
         }
       }
     }
@@ -626,31 +716,30 @@ ensure_website_project_updates($pdo);
 
 ensure_client_portal_tables($pdo);
 
-$totalUsers = (int)$pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
-$adminUsers = (int)$pdo->query("SELECT COUNT(*) FROM user_roles WHERE role = 'admin'")->fetchColumn();
-$staffUsers = (int)$pdo->query("SELECT COUNT(*) FROM user_roles WHERE role <> 'admin'")->fetchColumn();
-$journalEntries = (int)$pdo->query("SELECT COUNT(*) FROM purchase_entries")->fetchColumn();
-$journalCash = (float)$pdo->query("SELECT COALESCE(SUM(cash),0) FROM purchase_entries")->fetchColumn();
-$journalTotal = (float)$pdo->query("SELECT COALESCE(SUM(total),0) FROM purchase_entries")->fetchColumn();
-$clientCount = (int)$pdo->query("SELECT COUNT(*) FROM website_clients")->fetchColumn();
-$projectAssignments = (int)$pdo->query("SELECT COUNT(*) FROM website_client_projects")->fetchColumn();
-$testimonialsPending = (int)$pdo->query("SELECT COUNT(*) FROM website_testimonials WHERE is_approved = 0")->fetchColumn();
-$projectUpdates = (int)$pdo->query("SELECT COUNT(*) FROM website_project_updates")->fetchColumn();
+require __DIR__ . '/includes/admin_overview.php';
+$featureFlags = feature_flags_get($pdo);
+$newInquiries = $featureFlags['inquiries'] ? admin_overview_new_inquiries($pdo) : 0;
+$testimonialsPending = $featureFlags['company_content']
+  ? (int)$pdo->query("SELECT COUNT(*) FROM website_testimonials WHERE is_approved = 0")->fetchColumn()
+  : 0;
+$overviewTotals = [
+  'Total users' => (int)$pdo->query("SELECT COUNT(*) FROM users")->fetchColumn(),
+  'Admin users' => (int)$pdo->query("SELECT COUNT(*) FROM user_roles WHERE role = 'admin'")->fetchColumn(),
+  'Staff accounts' => (int)$pdo->query("SELECT COUNT(*) FROM user_roles WHERE role <> 'admin'")->fetchColumn(),
+  'Project updates' => (int)$pdo->query("SELECT COUNT(*) FROM website_project_updates")->fetchColumn(),
+  'Clients' => (int)$pdo->query("SELECT COUNT(*) FROM website_clients")->fetchColumn(),
+  'Assignments' => (int)$pdo->query("SELECT COUNT(*) FROM website_client_projects")->fetchColumn(),
+];
 $maintenanceEnabled = maintenance_mode_is_enabled($pdo);
 $maintenanceMessage = maintenance_mode_message($pdo);
 $maintenanceRetryAfter = (int)site_setting_get($pdo, 'maintenance_retry_after', '3600');
 
-$staffList = $pdo->query(
-  "SELECT u.id, u.name, u.email, u.created_at,
-          COALESCE(r.role, 'staff') AS role,
-          COALESCE(staff_access.setting_value, '0') AS access_disabled,
-          p.job_title, p.department, p.phone, p.address, p.bio, p.updated_at AS profile_updated_at
-   FROM users u
-   LEFT JOIN user_roles r ON r.user_id = u.id
-   LEFT JOIN staff_profiles p ON p.user_id = u.id
-   LEFT JOIN site_settings staff_access ON staff_access.setting_key = CONCAT('staff_disabled_', u.id)
-   ORDER BY u.created_at DESC"
-)->fetchAll(PDO::FETCH_ASSOC);
+$staffFilters = admin_staff_filters();
+$staffDirectory = admin_staff_directory($pdo, $staffFilters);
+
+$auditFilters = admin_audit_filters();
+$auditTypes = admin_audit_types();
+$auditHistory = admin_audit_history($pdo, $auditFilters);
 
 $recentActivity = $pdo->query(
   "SELECT l.created_at, l.action, l.details, u.name AS staff_name, a.name AS actor_name
@@ -675,28 +764,16 @@ $recentProjects = $pdo->query(
    LIMIT 5"
 )->fetchAll(PDO::FETCH_ASSOC);
 
-$contentProjects = $pdo->query(
-  "SELECT id, slug, title, location, year, type, status, cover, before_image, after_image, summary, materials, gallery
-   FROM website_projects
-   ORDER BY id DESC
-   LIMIT 12"
-)->fetchAll(PDO::FETCH_ASSOC);
-
-$contentServices = $pdo->query(
-  "SELECT id, slug, name, desc_text, href, range_text, timeline_text
-   FROM website_services
-   ORDER BY id DESC
-   LIMIT 12"
-)->fetchAll(PDO::FETCH_ASSOC);
-
-$projectMediaRows = $pdo->query(
-  "SELECT pm.id, pm.project_id, pm.path, pm.created_at, p.title AS project_title
-   FROM website_project_media pm
-   INNER JOIN website_projects p ON p.id = pm.project_id
-   WHERE pm.media_type = 'gallery'
-   ORDER BY pm.created_at DESC, pm.id DESC
-   LIMIT 24"
-)->fetchAll(PDO::FETCH_ASSOC);
+$projects = admin_catalog_page(
+  $pdo, 'website_projects',
+  'id, slug, title, location, year, type, status, cover, before_image, after_image, summary, materials',
+  ['title', 'slug', 'location', 'type', 'status'], 'project'
+);
+$services = admin_catalog_page(
+  $pdo, 'website_services',
+  'id, slug, name, desc_text, href, range_text, timeline_text',
+  ['name', 'slug', 'desc_text'], 'service'
+);
 
 $permissionCatalog = permission_catalog();
 $roles = $pdo->query("SELECT slug, name, is_system, created_at, updated_at FROM roles ORDER BY is_system DESC, name ASC")->fetchAll(PDO::FETCH_ASSOC);
@@ -707,144 +784,57 @@ foreach ($rolePermRows as $row) {
 }
 $roleOptions = $roles;
 $featureCatalog = feature_catalog();
-$featureFlags = feature_flags_get($pdo);
 
-$title = 'Admin Dashboard';
+require __DIR__ . '/includes/admin_presentation.php';
+$adminName = trim((string)($_SESSION['name'] ?? '')) ?: 'Administrator';
+$adminSections = [
+  'overview' => ['Overview', 'home'],
+  'content' => ['Website Content', 'content'],
+  'staff' => ['Staff', 'staff'],
+  'roles' => ['Roles', 'shield'],
+  'activity' => ['Activity', 'activity'],
+  'features' => ['Feature Toggles', 'sliders'],
+  'maintenance' => ['Maintenance', 'settings'],
+];
+$pageContainerClass = 'container-fluid admin-page-container';
+$extraStylesheets = ['assets/css/admin-dashboard.css'];
 include __DIR__ . '/templates/header.php';
 ?>
-<style>
-  .admin-shell {
-    background:
-      radial-gradient(circle at top left, rgba(13,110,253,.10), transparent 30%),
-      radial-gradient(circle at top right, rgba(32,201,151,.10), transparent 25%),
-      linear-gradient(180deg, #f8fafc 0%, #f3f6fb 100%);
-    border-radius: 1.5rem;
-  }
-  .admin-hero {
-    border: 1px solid rgba(15, 23, 42, 0.08);
-    background: rgba(255,255,255,.78);
-    backdrop-filter: blur(12px);
-    box-shadow: 0 20px 60px rgba(15,23,42,.08);
-  }
-  .admin-card {
-    border: 1px solid rgba(15, 23, 42, 0.08);
-    box-shadow: 0 14px 40px rgba(15,23,42,.06);
-    border-radius: 1rem;
-    background: #fff;
-  }
-  .admin-tabs .nav-link {
-    border-radius: 999px;
-    font-weight: 600;
-    color: #334155;
-  }
-  .admin-tabs .nav-link.active {
-    background: #0d6efd;
-    color: #fff;
-    box-shadow: 0 10px 24px rgba(13,110,253,.22);
-  }
-  .stat-tile {
-    min-height: 110px;
-    border-radius: 1rem;
-    background: linear-gradient(180deg, #fff, #f8fafc);
-    border: 1px solid rgba(15,23,42,.06);
-  }
-  .table thead th {
-    color: #64748b;
-    text-transform: uppercase;
-    font-size: .74rem;
-    letter-spacing: .04em;
-  }
-</style>
-<div class="container py-4">
-  <div class="admin-shell p-3 p-lg-4">
-    <div class="admin-hero p-4 p-lg-5 mb-4">
-      <div class="d-flex flex-wrap gap-3 align-items-start justify-content-between">
-        <div class="me-3">
-          <div class="text-uppercase small text-primary fw-semibold mb-2">Admin Workspace</div>
-          <h1 class="display-6 fw-bold mb-2">Operations command center</h1>
-          <div class="text-secondary">Manage staff, roles, profiles, activity, and maintenance from one polished workspace.</div>
-        </div>
-        <div class="d-flex flex-wrap gap-2">
-          <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#staffModal" data-mode="create">Add staff</button>
-          <a class="btn btn-outline-secondary" href="purchase_list.php">Journal</a>
-          <a class="btn btn-outline-danger" href="database_import.php">Import SQL</a>
-          <a class="btn btn-outline-dark" href="database_export.php">Backup</a>
-        </div>
-      </div>
-
-      <div class="row g-3 mt-3">
-        <div class="col-md-3"><div class="stat-tile p-3"><div class="text-muted small">Total users</div><div class="fs-2 fw-bold"><?= number_format($totalUsers) ?></div></div></div>
-        <div class="col-md-3"><div class="stat-tile p-3"><div class="text-muted small">Admin users</div><div class="fs-2 fw-bold"><?= number_format($adminUsers) ?></div></div></div>
-        <div class="col-md-3"><div class="stat-tile p-3"><div class="text-muted small">Staff accounts</div><div class="fs-2 fw-bold"><?= number_format($staffUsers) ?></div></div></div>
-        <div class="col-md-3"><div class="stat-tile p-3"><div class="text-muted small">Project updates</div><div class="fs-2 fw-bold"><?= number_format($projectUpdates) ?></div></div></div>
-      </div>
-    </div>
-
-  <?php if ($maintenanceSaved): ?>
-    <div class="alert alert-success">Maintenance settings updated.</div>
-  <?php endif; ?>
-  <?php if ($flashSuccess): ?>
-    <div class="alert alert-success"><?= htmlspecialchars($flashSuccess, ENT_QUOTES, 'UTF-8') ?></div>
-  <?php endif; ?>
-  <?php if ($flashError): ?>
-    <div class="alert alert-danger"><?= htmlspecialchars($flashError, ENT_QUOTES, 'UTF-8') ?></div>
-  <?php endif; ?>
-
-  <ul class="nav nav-pills gap-2 admin-tabs mb-3" id="adminTabs" role="tablist">
-    <li class="nav-item" role="presentation"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-overview" type="button" role="tab">Overview</button></li>
-    <li class="nav-item" role="presentation"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-features" type="button" role="tab">Feature Toggles</button></li>
-    <li class="nav-item" role="presentation"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-roles" type="button" role="tab">Roles</button></li>
-    <li class="nav-item" role="presentation"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-staff" type="button" role="tab">Staff</button></li>
-    <li class="nav-item" role="presentation"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-activity" type="button" role="tab">Activity</button></li>
-    <li class="nav-item" role="presentation"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-maintenance" type="button" role="tab">Maintenance</button></li>
-  </ul>
+<a class="visually-hidden-focusable" href="#admin-main">Skip to admin content</a>
+<div class="admin-frame">
+  <?php require __DIR__ . '/views/admin_navigation.php'; ?>
+  <main class="admin-main" id="admin-main" tabindex="-1">
+    <header class="admin-heading d-flex align-items-center gap-2">
+      <button class="btn btn-sm btn-outline-secondary d-lg-none" type="button" data-bs-toggle="offcanvas"
+              data-bs-target="#adminSidebar" aria-controls="adminSidebar" aria-label="Open admin navigation"><?= admin_icon('menu') ?></button>
+      <h1 id="admin-panel-title">Overview</h1>
+    </header>
+    <?php if ($flashError): ?>
+      <div class="alert alert-danger" role="alert"><?= admin_catalog_escape($flashError) ?></div>
+    <?php endif; ?>
 
   <div class="tab-content">
-    <div class="tab-pane fade show active" id="tab-overview" role="tabpanel">
+    <div class="tab-pane fade show active" id="tab-overview" role="tabpanel" aria-labelledby="admin-overview-tab">
+      <?php require __DIR__ . '/views/admin_overview.php'; ?>
+    </div>
+
+    <div class="tab-pane fade" id="tab-content" role="tabpanel" aria-labelledby="admin-content-tab">
       <div class="row g-3">
-        <div class="col-lg-8">
-      <div class="card admin-card h-100">
-        <div class="card-header bg-white fw-semibold">Quick actions</div>
-        <div class="card-body d-flex flex-wrap gap-2">
-              <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#staffModal" data-mode="create">Add staff</button>
-              <button class="btn btn-outline-primary" data-bs-toggle="modal" data-bs-target="#maintenanceModal">Edit maintenance</button>
-              <a class="btn btn-outline-secondary" href="journal_export.php">Journal export</a>
-              <a class="btn btn-outline-secondary" href="journal_import.php">Journal import</a>
-              <a class="btn btn-outline-secondary" href="admin_about.php">Edit About page</a>
-              <a class="btn btn-outline-secondary" href="testimonials_admin.php">Testimonials</a>
-              <a class="btn btn-outline-secondary" href="project_updates_admin.php">Project updates</a>
-              <a class="btn btn-outline-secondary" href="client_portal_admin.php">Client portal</a>
-              <a class="btn btn-outline-secondary" href="inquiries.php">Inquiries</a>
-            </div>
-          </div>
-        </div>
-        <div class="col-lg-4">
-          <div class="card admin-card h-100">
-            <div class="card-header bg-white fw-semibold">Status</div>
-            <div class="card-body">
-              <div class="d-flex justify-content-between border-bottom py-2"><span>Maintenance</span><strong><?= $maintenanceEnabled ? 'On' : 'Off' ?></strong></div>
-              <div class="d-flex justify-content-between border-bottom py-2"><span>Clients</span><strong><?= number_format($clientCount) ?></strong></div>
-              <div class="d-flex justify-content-between border-bottom py-2"><span>Assignments</span><strong><?= number_format($projectAssignments) ?></strong></div>
-              <div class="d-flex justify-content-between py-2"><span>Pending testimonials</span><strong><?= number_format($testimonialsPending) ?></strong></div>
-            </div>
-          </div>
-        </div>
-      </div>
-      <div class="row g-3 mt-1">
-        <div class="col-lg-6">
+        <div class="col-xl-6">
           <div class="card admin-card h-100">
             <div class="card-header bg-white d-flex justify-content-between align-items-center">
               <span class="fw-semibold">Projects</span>
               <button class="btn btn-sm btn-primary" data-bs-toggle="modal" data-bs-target="#projectModal" data-project="<?= admin_project_payload_json([]) ?>">Add project</button>
             </div>
+            <?php admin_catalog_search('project', $projects['query']); ?>
             <div class="table-responsive">
               <table class="table mb-0 align-middle">
                 <thead><tr><th>Project</th><th>Status</th><th></th></tr></thead>
                 <tbody>
-                  <?php if (!$contentProjects): ?>
-                    <tr><td colspan="3" class="text-center text-muted py-3">No projects yet.</td></tr>
+                  <?php if (!$projects['rows']): ?>
+                    <tr><td colspan="3" class="text-center text-muted py-3"><?= $projects['query'] === '' ? 'No projects yet.' : 'No matching projects.' ?></td></tr>
                   <?php else: ?>
-                    <?php foreach ($contentProjects as $p): ?>
+                    <?php foreach ($projects['rows'] as $p): ?>
                       <tr>
                         <td>
                           <div class="fw-semibold"><?= htmlspecialchars((string)$p['title'], ENT_QUOTES, 'UTF-8') ?></div>
@@ -856,7 +846,7 @@ include __DIR__ . '/templates/header.php';
                             data-project="<?= admin_project_payload_json($p) ?>"
                             data-project-id="<?= (int)$p['id'] ?>"
                           >Edit</button>
-                          <form method="post" class="d-inline" onsubmit="return confirm('Delete this project?')">
+                          <form method="post" action="<?= admin_catalog_escape(admin_catalog_url()) ?>" class="d-inline" onsubmit="return confirm('Delete this project?')">
                             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8') ?>">
                             <input type="hidden" name="action" value="delete_project">
                             <input type="hidden" name="id" value="<?= (int)$p['id'] ?>">
@@ -869,22 +859,24 @@ include __DIR__ . '/templates/header.php';
                 </tbody>
               </table>
             </div>
+            <?php admin_catalog_pagination('project', $projects); ?>
           </div>
         </div>
-        <div class="col-lg-6">
+        <div class="col-xl-6">
           <div class="card admin-card h-100">
             <div class="card-header bg-white d-flex justify-content-between align-items-center">
               <span class="fw-semibold">Services</span>
               <button class="btn btn-sm btn-primary" data-bs-toggle="modal" data-bs-target="#serviceModal">Add service</button>
             </div>
+            <?php admin_catalog_search('service', $services['query']); ?>
             <div class="table-responsive">
               <table class="table mb-0 align-middle">
                 <thead><tr><th>Service</th><th>Range</th><th></th></tr></thead>
                 <tbody>
-                  <?php if (!$contentServices): ?>
-                    <tr><td colspan="3" class="text-center text-muted py-3">No services yet.</td></tr>
+                  <?php if (!$services['rows']): ?>
+                    <tr><td colspan="3" class="text-center text-muted py-3"><?= $services['query'] === '' ? 'No services yet.' : 'No matching services.' ?></td></tr>
                   <?php else: ?>
-                    <?php foreach ($contentServices as $s): ?>
+                    <?php foreach ($services['rows'] as $s): ?>
                       <tr>
                         <td>
                           <div class="fw-semibold"><?= htmlspecialchars((string)$s['name'], ENT_QUOTES, 'UTF-8') ?></div>
@@ -901,7 +893,7 @@ include __DIR__ . '/templates/header.php';
                             data-range="<?= htmlspecialchars((string)($s['range_text'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
                             data-timeline="<?= htmlspecialchars((string)($s['timeline_text'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
                           >Edit</button>
-                          <form method="post" class="d-inline" onsubmit="return confirm('Delete this service?')">
+                          <form method="post" action="<?= admin_catalog_escape(admin_catalog_url()) ?>" class="d-inline" onsubmit="return confirm('Delete this service?')">
                             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8') ?>">
                             <input type="hidden" name="action" value="delete_service">
                             <input type="hidden" name="id" value="<?= (int)$s['id'] ?>">
@@ -914,12 +906,13 @@ include __DIR__ . '/templates/header.php';
                 </tbody>
               </table>
             </div>
+            <?php admin_catalog_pagination('service', $services); ?>
           </div>
         </div>
       </div>
     </div>
 
-    <div class="tab-pane fade" id="tab-features" role="tabpanel">
+    <div class="tab-pane fade" id="tab-features" role="tabpanel" aria-labelledby="admin-features-tab">
       <div class="row g-3">
         <div class="col-lg-5">
           <div class="card admin-card h-100">
@@ -976,7 +969,7 @@ include __DIR__ . '/templates/header.php';
       </div>
     </div>
 
-    <div class="tab-pane fade" id="tab-roles" role="tabpanel">
+    <div class="tab-pane fade" id="tab-roles" role="tabpanel" aria-labelledby="admin-roles-tab">
       <div class="row g-3">
         <div class="col-lg-5">
           <div class="card admin-card h-100">
@@ -1070,25 +1063,35 @@ include __DIR__ . '/templates/header.php';
       </div>
     </div>
 
-    <div class="tab-pane fade" id="tab-staff" role="tabpanel">
+    <div class="tab-pane fade" id="tab-staff" role="tabpanel" aria-labelledby="admin-staff-tab">
       <div class="card admin-card">
         <div class="card-header bg-white d-flex align-items-center justify-content-between">
           <div class="fw-semibold">Staff directory</div>
           <button class="btn btn-sm btn-primary" data-bs-toggle="modal" data-bs-target="#staffModal" data-mode="create">Add staff</button>
         </div>
+        <?php require __DIR__ . '/views/admin_staff_filters.php'; ?>
         <div class="table-responsive">
           <table class="table mb-0 align-middle">
             <thead>
-              <tr><th>Staff</th><th>Role</th><th>Profile</th><th>Actions</th></tr>
+              <tr><th>Staff</th><th>Role</th><th>Profile</th><th>Access status</th><th>Actions</th></tr>
             </thead>
             <tbody>
-              <?php foreach ($staffList as $staff): ?>
+              <?php if (!$staffDirectory['rows']): ?>
+                <tr><td colspan="5" class="text-center text-body-secondary py-4">No matching staff accounts.</td></tr>
+              <?php endif; ?>
+              <?php foreach ($staffDirectory['rows'] as $staff): ?>
+                <?php $disabled = (string)$staff['access_disabled'] === '1'; ?>
                 <tr>
                   <td>
-                    <div class="fw-semibold"><?= htmlspecialchars((string)$staff['name'], ENT_QUOTES, 'UTF-8') ?></div>
-                    <div class="text-muted small"><?= htmlspecialchars((string)$staff['email'], ENT_QUOTES, 'UTF-8') ?></div>
+                    <div class="d-flex align-items-center gap-2">
+                      <span class="admin-avatar admin-avatar-row" aria-hidden="true"><?= admin_catalog_escape(admin_initials((string)$staff['name'])) ?></span>
+                      <div>
+                        <div class="fw-semibold"><?= admin_catalog_escape((string)$staff['name']) ?></div>
+                        <div class="text-muted small"><?= admin_catalog_escape((string)$staff['email']) ?></div>
+                      </div>
+                    </div>
                   </td>
-                  <td><span class="badge text-bg-light border"><?= htmlspecialchars(ucfirst((string)$staff['role']), ENT_QUOTES, 'UTF-8') ?></span></td>
+                  <td><span class="badge text-bg-light border"><?= admin_catalog_escape($staffDirectory['roles'][$staff['role']] ?? (string)$staff['role']) ?></span></td>
                   <td>
                     <div class="small">
                       <div><span class="text-muted">Title:</span> <?= htmlspecialchars((string)($staff['job_title'] ?? 'Not set'), ENT_QUOTES, 'UTF-8') ?></div>
@@ -1096,6 +1099,7 @@ include __DIR__ . '/templates/header.php';
                       <div><span class="text-muted">Updated:</span> <?= htmlspecialchars((string)($staff['profile_updated_at'] ?? $staff['created_at']), ENT_QUOTES, 'UTF-8') ?></div>
                     </div>
                   </td>
+                  <td><span class="badge <?= $disabled ? 'text-bg-secondary' : 'text-bg-success' ?>"><?= $disabled ? 'Deactivated' : 'Active' ?></span></td>
                   <td class="text-nowrap">
                     <button
                       class="btn btn-sm btn-outline-primary me-1"
@@ -1119,8 +1123,7 @@ include __DIR__ . '/templates/header.php';
                       data-name="<?= htmlspecialchars((string)$staff['name'], ENT_QUOTES, 'UTF-8') ?>"
                     >Reset pass</button>
                     <?php if ($staff['role'] !== 'admin' && (int)$staff['id'] !== $currentAdminId): ?>
-                      <?php $disabled = (string)$staff['access_disabled'] === '1'; ?>
-                      <form method="post" class="d-inline" <?php if (!$disabled): ?>onsubmit="return confirm('Deactivate this staff account?')"<?php endif; ?>>
+                      <form method="post" action="<?= admin_catalog_escape(admin_staff_url()) ?>" class="d-inline" <?php if (!$disabled): ?>onsubmit="return confirm('Deactivate this staff account?')"<?php endif; ?>>
                         <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8') ?>">
                         <input type="hidden" name="user_id" value="<?= (int)$staff['id'] ?>">
                         <input type="hidden" name="enabled" value="<?= $disabled ? '1' : '0' ?>">
@@ -1133,10 +1136,22 @@ include __DIR__ . '/templates/header.php';
             </tbody>
           </table>
         </div>
+        <nav class="d-flex flex-wrap gap-2 justify-content-between align-items-center p-3 border-top" aria-label="Staff pagination">
+          <span class="small text-body-secondary">Page <?= $staffDirectory['page'] ?> of <?= $staffDirectory['pages'] ?> · <?= number_format($staffDirectory['total']) ?> <?= $staffDirectory['total'] === 1 ? 'account' : 'accounts' ?></span>
+          <div class="d-flex gap-2">
+            <?php if ($staffDirectory['page'] > 1): ?>
+              <a class="btn btn-sm btn-outline-secondary" href="<?= admin_catalog_escape(admin_staff_url(['staff_page' => $staffDirectory['page'] - 1])) ?>">Previous</a>
+            <?php endif; ?>
+            <?php if ($staffDirectory['page'] < $staffDirectory['pages']): ?>
+              <a class="btn btn-sm btn-outline-secondary" href="<?= admin_catalog_escape(admin_staff_url(['staff_page' => $staffDirectory['page'] + 1])) ?>">Next</a>
+            <?php endif; ?>
+          </div>
+        </nav>
       </div>
     </div>
 
-    <div class="tab-pane fade" id="tab-activity" role="tabpanel">
+    <div class="tab-pane fade" id="tab-activity" role="tabpanel" aria-labelledby="admin-activity-tab">
+      <?php require __DIR__ . '/views/admin_audit_history.php'; ?>
       <div class="card admin-card">
         <div class="card-header bg-white fw-semibold">Recent staff activity</div>
         <div class="table-responsive">
@@ -1168,7 +1183,7 @@ include __DIR__ . '/templates/header.php';
       </div>
     </div>
 
-    <div class="tab-pane fade" id="tab-maintenance" role="tabpanel">
+    <div class="tab-pane fade" id="tab-maintenance" role="tabpanel" aria-labelledby="admin-maintenance-tab">
       <div class="row g-3">
         <div class="col-lg-5">
           <div class="card admin-card h-100">
@@ -1192,10 +1207,27 @@ include __DIR__ . '/templates/header.php';
     </div>
   </div>
 
+  </main>
+</div>
+
+<?php if ($flashSuccess): ?>
+  <div class="toast-container position-fixed bottom-0 end-0 p-3 admin-toast-anchor">
+    <div class="toast show" id="admin-success-toast" role="status" aria-live="polite" aria-atomic="true">
+      <div class="d-flex align-items-center">
+        <div class="toast-body d-flex align-items-center gap-2">
+          <span class="text-success"><?= admin_icon('check') ?></span><?= admin_catalog_escape($flashSuccess) ?>
+        </div>
+        <button class="btn-close me-2 ms-auto" type="button" data-bs-dismiss="toast" aria-label="Dismiss notification"></button>
+      </div>
+    </div>
+  </div>
+<?php endif; ?>
+<?php require __DIR__ . '/views/admin_jump_modal.php'; ?>
+
   <div class="modal fade mb-admin-modal" id="staffModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-lg modal-dialog-centered">
       <div class="modal-content">
-        <form method="post" enctype="multipart/form-data">
+        <form method="post" action="<?= admin_catalog_escape(admin_staff_url()) ?>" enctype="multipart/form-data">
           <div class="modal-header">
             <div>
               <h5 class="modal-title mb-0">Add staff</h5>
@@ -1237,7 +1269,7 @@ include __DIR__ . '/templates/header.php';
   <div class="modal fade mb-admin-modal" id="staffEditModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-lg modal-dialog-centered">
       <div class="modal-content">
-        <form method="post">
+        <form method="post" action="<?= admin_catalog_escape(admin_staff_url()) ?>">
           <div class="modal-header">
             <div>
               <h5 class="modal-title mb-0">Edit staff</h5>
@@ -1279,7 +1311,7 @@ include __DIR__ . '/templates/header.php';
   <div class="modal fade mb-admin-modal" id="passwordModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered">
       <div class="modal-content">
-        <form method="post">
+        <form method="post" action="<?= admin_catalog_escape(admin_staff_url()) ?>">
           <div class="modal-header">
             <h5 class="modal-title">Reset password</h5>
             <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
@@ -1344,14 +1376,14 @@ include __DIR__ . '/templates/header.php';
   </div>
 
   <div class="modal fade mb-admin-modal" id="projectModal" tabindex="-1" aria-hidden="true">
-    <div class="modal-dialog modal-lg modal-dialog-centered">
+    <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
       <div class="modal-content">
-        <form method="post" enctype="multipart/form-data">
-          <div class="modal-header">
-            <h5 class="modal-title">Project</h5>
-            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-          </div>
-          <div class="modal-body">
+        <div class="modal-header">
+          <h5 class="modal-title">Project</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+        </div>
+        <div class="modal-body">
+          <form id="projectEditForm" method="post" action="<?= admin_catalog_escape(admin_catalog_url()) ?>" enctype="multipart/form-data">
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8') ?>">
             <input type="hidden" name="action" value="save_project">
             <input type="hidden" name="id" id="project_id">
@@ -1411,22 +1443,19 @@ include __DIR__ . '/templates/header.php';
                 <input class="form-control" type="file" name="gallery_uploads[]" accept="image/*" multiple>
                 <div class="form-text">Upload one or more images to add to the project gallery.</div>
               </div>
-              <div class="col-12">
-                <div class="d-flex justify-content-between align-items-center">
-                  <label class="form-label mb-0">Recent uploads</label>
-                  <div class="small text-muted">Latest gallery files for this project</div>
-                </div>
-                <div id="project_recent_uploads" class="d-flex flex-wrap gap-2 mt-2"></div>
-              </div>
               <div class="col-12"><label class="form-label">Materials</label><textarea class="form-control" rows="3" name="materials_text" id="project_materials_text" placeholder="One material per line or comma-separated"></textarea></div>
               <div class="col-12"><label class="form-label">Summary</label><textarea class="form-control" rows="4" name="summary" id="project_summary"></textarea></div>
             </div>
-          </div>
-          <div class="modal-footer">
-            <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
-            <button type="submit" class="btn btn-primary">Save project</button>
-          </div>
-        </form>
+          </form>
+          <section class="mt-3" aria-label="Project gallery">
+            <div class="fw-semibold">Project gallery</div>
+            <div id="project_gallery_items" class="d-flex flex-wrap gap-2 mt-2" aria-live="polite"></div>
+          </section>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
+          <button type="submit" form="projectEditForm" class="btn btn-primary">Save project</button>
+        </div>
       </div>
     </div>
   </div>
@@ -1434,7 +1463,7 @@ include __DIR__ . '/templates/header.php';
   <div class="modal fade mb-admin-modal" id="serviceModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-lg modal-dialog-centered">
       <div class="modal-content">
-        <form method="post">
+        <form method="post" action="<?= admin_catalog_escape(admin_catalog_url()) ?>">
           <div class="modal-header">
             <h5 class="modal-title">Service</h5>
             <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
@@ -1461,97 +1490,6 @@ include __DIR__ . '/templates/header.php';
     </div>
   </div>
 
-  <?php
-    $mediaBuckets = [];
-    foreach ($projectMediaRows as $mediaRow) {
-      $pid = (int)$mediaRow['project_id'];
-      if (!isset($mediaBuckets[$pid])) {
-        $mediaBuckets[$pid] = [];
-      }
-      $mediaBuckets[$pid][] = $mediaRow;
-    }
-  ?>
-  <div class="d-none" id="project_media_buckets">
-    <?php foreach ($mediaBuckets as $pid => $items): ?>
-      <div data-project-id="<?= (int)$pid ?>">
-        <?php foreach ($items as $m): ?>
-          <div class="border rounded-3 p-2 bg-light d-inline-flex flex-column gap-2 me-2 mb-2 align-top" style="width: 140px;">
-            <?php $mediaUrl = admin_project_media_url((string)$m['path']); ?>
-            <a href="<?= htmlspecialchars($mediaUrl, ENT_QUOTES, 'UTF-8') ?>" target="_blank" rel="noopener">
-              <img src="<?= htmlspecialchars($mediaUrl, ENT_QUOTES, 'UTF-8') ?>" alt="" class="img-fluid rounded" style="height:90px; object-fit:cover; width:100%;">
-            </a>
-            <div class="small text-muted text-truncate"><?= htmlspecialchars((string)($m['created_at'] ?? ''), ENT_QUOTES, 'UTF-8') ?></div>
-            <form method="post" onsubmit="return confirm('Delete this gallery image?')">
-              <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8') ?>">
-              <input type="hidden" name="action" value="delete_project_media">
-              <input type="hidden" name="project_id" value="<?= (int)$pid ?>">
-              <input type="hidden" name="media_id" value="<?= (int)$m['id'] ?>">
-              <button class="btn btn-sm btn-outline-danger w-100">Delete</button>
-            </form>
-          </div>
-        <?php endforeach; ?>
-      </div>
-    <?php endforeach; ?>
-  </div>
-
-  <div class="row g-3">
-    <div class="col-lg-6">
-      <div class="card h-100">
-        <div class="card-header fw-semibold">Recent journal entries</div>
-        <div class="card-body p-0">
-          <div class="table-responsive">
-            <table class="table table-sm mb-0 align-middle">
-              <thead class="table-light">
-                <tr><th>Date</th><th>Supplier</th><th class="text-end">Total</th><th class="text-end">Cash</th></tr>
-              </thead>
-              <tbody>
-                <?php if (!$recentJournal): ?>
-                  <tr><td colspan="4" class="text-center text-muted py-3">No entries yet.</td></tr>
-                <?php else: ?>
-                  <?php foreach ($recentJournal as $row): ?>
-                    <tr>
-                      <td><?= htmlspecialchars((string)$row['date'], ENT_QUOTES, 'UTF-8') ?></td>
-                      <td><?= htmlspecialchars((string)$row['supplier'], ENT_QUOTES, 'UTF-8') ?></td>
-                      <td class="text-end"><?= number_format((float)$row['total'], 2) ?></td>
-                      <td class="text-end"><?= number_format((float)$row['cash'], 2) ?></td>
-                    </tr>
-                  <?php endforeach; ?>
-                <?php endif; ?>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </div>
-    <div class="col-lg-6">
-      <div class="card h-100">
-        <div class="card-header fw-semibold">Recent project updates</div>
-        <div class="card-body p-0">
-          <div class="table-responsive">
-            <table class="table table-sm mb-0 align-middle">
-              <thead class="table-light">
-                <tr><th>Project</th><th>Title</th><th>Date</th></tr>
-              </thead>
-              <tbody>
-                <?php if (!$recentProjects): ?>
-                  <tr><td colspan="3" class="text-center text-muted py-3">No project updates yet.</td></tr>
-                <?php else: ?>
-                  <?php foreach ($recentProjects as $row): ?>
-                    <tr>
-                      <td><?= htmlspecialchars((string)$row['project_id'], ENT_QUOTES, 'UTF-8') ?></td>
-                      <td><?= htmlspecialchars((string)$row['title'], ENT_QUOTES, 'UTF-8') ?></td>
-                      <td><?= htmlspecialchars((string)$row['created_at'], ENT_QUOTES, 'UTF-8') ?></td>
-                    </tr>
-                  <?php endforeach; ?>
-                <?php endif; ?>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
 <script>
 window.addEventListener('DOMContentLoaded', () => {
   const staffEditModal = document.getElementById('staffEditModal');
@@ -1560,6 +1498,30 @@ window.addEventListener('DOMContentLoaded', () => {
   const maintenanceModal = document.getElementById('maintenanceModal');
   const tabButtons = document.querySelectorAll('#adminTabs [data-bs-toggle="tab"]');
   const bootstrapTabs = window.bootstrap?.Tab || null;
+  document.querySelectorAll('[data-admin-action-tooltip]').forEach((action) => {
+    if (!window.bootstrap?.Tooltip) {
+      action.title = action.dataset.adminActionTooltip;
+      return;
+    }
+    const tooltip = new bootstrap.Tooltip(action, { title: action.dataset.adminActionTooltip });
+    action.addEventListener('click', () => tooltip.hide());
+  });
+  const panelTitle = document.getElementById('admin-panel-title');
+  const sidebar = document.getElementById('adminSidebar');
+  const appNavbar = document.querySelector('.app-navbar');
+  if (appNavbar) {
+    const updateHeaderOffset = () => sidebar.closest('.admin-frame').style.setProperty(
+      '--admin-header-height', appNavbar.offsetHeight + 'px'
+    );
+    updateHeaderOffset();
+    if (window.ResizeObserver) new ResizeObserver(updateHeaderOffset).observe(appNavbar);
+  }
+  const jumpModal = document.getElementById('adminJumpModal');
+  const jumpQuery = document.getElementById('admin-jump-query');
+  const jumpLinks = Array.from(document.querySelectorAll('#admin-jump-results a'));
+  const jumpEmpty = document.getElementById('admin-jump-empty');
+  const toast = document.getElementById('admin-success-toast');
+  if (toast && window.bootstrap?.Toast) bootstrap.Toast.getOrCreateInstance(toast, { autohide: false });
 
   const setTabHash = (target) => {
     if (target) {
@@ -1570,15 +1532,74 @@ window.addEventListener('DOMContentLoaded', () => {
   tabButtons.forEach((btn) => {
     btn.addEventListener('shown.bs.tab', (event) => {
       setTabHash(event.target.getAttribute('data-bs-target'));
+      panelTitle.textContent = event.target.textContent.trim();
+    });
+    btn.addEventListener('click', () => {
+      if (sidebar.classList.contains('show')) bootstrap.Offcanvas.getInstance(sidebar)?.hide();
+      window.scrollTo(0, 0);
     });
   });
 
-  if (location.hash) {
-    const initialTab = document.querySelector(`#adminTabs [data-bs-target="${location.hash}"]`);
-    if (initialTab && bootstrapTabs) {
-      bootstrapTabs.getOrCreateInstance(initialTab).show();
-    }
-  }
+  const showTab = (hash) => {
+    const target = Array.from(tabButtons).find((button) => button.dataset.bsTarget === hash);
+    if (target && bootstrapTabs) bootstrapTabs.getOrCreateInstance(target).show();
+  };
+
+  const catalogParams = new URLSearchParams(location.search);
+  const isLegacyCatalogUrl = ['', '#tab-overview'].includes(location.hash)
+    && ['project_q', 'project_page', 'service_q', 'service_page'].some((key) => catalogParams.has(key));
+  showTab(isLegacyCatalogUrl ? '#tab-content' : location.hash);
+
+  document.querySelectorAll('#tab-overview a[href^="#tab-"]').forEach((link) => {
+    link.addEventListener('click', (event) => {
+      if (!bootstrapTabs || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      showTab(link.hash);
+      window.scrollTo(0, 0);
+    });
+  });
+  window.addEventListener('hashchange', () => showTab(location.hash || '#tab-overview'));
+
+  const filterJumpLinks = () => {
+    const query = jumpQuery.value.trim().toLowerCase();
+    jumpLinks.forEach((link) => {
+      link.classList.toggle('d-none', !link.textContent.toLowerCase().includes(query));
+    });
+    jumpEmpty.hidden = jumpLinks.some((link) => !link.classList.contains('d-none'));
+  };
+  const jumpTrigger = document.querySelector('#adminSidebar [data-bs-target="#adminJumpModal"]');
+  jumpTrigger.addEventListener('click', (event) => {
+    if (!sidebar.classList.contains('show') || !window.bootstrap?.Modal) return;
+    event.stopPropagation();
+    sidebar.addEventListener('hidden.bs.offcanvas', () => {
+      bootstrap.Modal.getOrCreateInstance(jumpModal).show();
+    }, { once: true });
+    bootstrap.Offcanvas.getInstance(sidebar)?.hide();
+  });
+
+  let jumpReady = false;
+  jumpModal.addEventListener('show.bs.modal', () => {
+    jumpReady = false;
+    jumpQuery.value = '';
+    filterJumpLinks();
+  });
+  jumpModal.addEventListener('shown.bs.modal', () => {
+    jumpReady = true;
+    jumpQuery.focus();
+  });
+  jumpQuery.addEventListener('input', filterJumpLinks);
+  jumpQuery.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') jumpLinks.find((link) => !link.classList.contains('d-none'))?.click();
+  });
+  jumpLinks.forEach((link) => link.addEventListener('click', (event) => {
+    if (!bootstrapTabs || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const closeJump = () => bootstrap.Modal.getInstance(jumpModal)?.hide();
+    if (jumpReady) closeJump();
+    else jumpModal.addEventListener('shown.bs.modal', closeJump, { once: true });
+    showTab(link.hash);
+    window.scrollTo(0, 0);
+  }));
 
   staffEditModal?.addEventListener('show.bs.modal', (event) => {
     const button = event.relatedTarget;
@@ -1633,9 +1654,8 @@ window.addEventListener('DOMContentLoaded', () => {
     });
   };
 
-  const recentUploadsHost = document.getElementById('project_recent_uploads');
-  const mediaBuckets = document.getElementById('project_media_buckets');
-  const defaultRecent = recentUploadsHost ? recentUploadsHost.innerHTML : '';
+  const galleryHost = document.getElementById('project_gallery_items');
+  let galleryRequest;
   const projectModal = document.getElementById('projectModal');
 
   const mediaPreviewMap = {
@@ -1733,33 +1753,37 @@ window.addEventListener('DOMContentLoaded', () => {
     return String(project.id || button?.getAttribute('data-project-id') || '');
   };
 
-  if (recentUploadsHost && mediaBuckets) {
-    const refreshRecentUploads = (projectId) => {
-      const bucket = mediaBuckets.querySelector(`[data-project-id="${projectId}"]`);
-      recentUploadsHost.innerHTML = bucket ? bucket.innerHTML : '<div class="text-muted small">No gallery uploads yet.</div>';
-    };
+  projectModal?.addEventListener('show.bs.modal', async (event) => {
+    galleryRequest?.abort();
+    const projectId = loadProjectModal(event.relatedTarget);
+    galleryHost.textContent = 'Save the project to view its gallery.';
+    if (!projectId) return;
+    galleryHost.innerHTML = '<span class="d-inline-flex align-items-center gap-2 small text-body-secondary"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span>Loading gallery…</span>';
+    galleryHost.setAttribute('aria-busy', 'true');
 
-    projectModal?.addEventListener('show.bs.modal', (event) => {
-      const button = event.relatedTarget;
-      const projectId = button ? loadProjectModal(button) : '';
-      refreshRecentUploads(projectId);
-    });
-
-    staffModal?.addEventListener('show.bs.modal', () => {
-      recentUploadsHost.innerHTML = defaultRecent || '<div class="text-muted small">Open a project to view recent uploads.</div>';
-    });
-  }
-
-  projectModal?.addEventListener('show.bs.modal', (event) => {
-    const button = event.relatedTarget;
-    if (!button) {
-      resetProjectForm();
-      return;
+    const request = new AbortController();
+    galleryRequest = request;
+    const url = new URL(window.location.href);
+    url.searchParams.set('project_gallery', projectId);
+    try {
+      const response = await fetch(url, { signal: request.signal });
+      if (!response.ok || response.redirected) throw new Error('Gallery request failed');
+      const gallery = await response.text();
+      if (!request.signal.aborted) galleryHost.innerHTML = gallery;
+    } catch (error) {
+      if (!request.signal.aborted) galleryHost.textContent = 'Could not load the gallery. Reopen the project to retry.';
+    } finally {
+      if (!request.signal.aborted) galleryHost.removeAttribute('aria-busy');
     }
-    loadProjectModal(button);
+  });
+
+  projectModal?.addEventListener('hide.bs.modal', () => {
+    galleryRequest?.abort();
   });
 
   projectModal?.addEventListener('hidden.bs.modal', () => {
+    galleryHost.replaceChildren();
+    galleryHost.removeAttribute('aria-busy');
     resetProjectForm();
   });
 
